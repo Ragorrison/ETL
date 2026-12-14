@@ -1,0 +1,65 @@
+"""Punto de entrada: python -m olist_etl <comando>.
+
+Etapas en orden: extract -> quality -> transform -> gold -> load.
+`run` ejecuta las cuatro primeras; con --load también carga a PostgreSQL.
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+
+from olist_etl.config import get_settings
+from olist_etl.extract import run_extract
+from olist_etl.gold import run_gold
+from olist_etl.logging_setup import setup_logging
+from olist_etl.quality import format_table, run_quality
+from olist_etl.transform import format_results, run_transform
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="olist_etl", description="Pipeline ETL de Olist")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_extract = sub.add_parser("extract", help="CSV crudos -> Parquet bronze")
+    p_extract.add_argument("--force", action="store_true", help="reprocesa aunque no haya cambios")
+    sub.add_parser("quality", help="chequeos de calidad sobre bronze")
+    sub.add_parser("transform", help="bronze -> silver (limpieza y tipado)")
+    sub.add_parser("gold", help="silver -> gold (modelo estrella + conciliación)")
+    sub.add_parser("load", help="gold -> PostgreSQL (upserts y SCD tipo 2)")
+    p_run = sub.add_parser("run", help="extract + quality + transform + gold")
+    p_run.add_argument("--force", action="store_true")
+    p_run.add_argument("--load", action="store_true", help="además carga a PostgreSQL")
+
+    args = parser.parse_args(argv)
+    s = get_settings()
+    setup_logging(s.log_level)
+    is_run = args.command == "run"
+
+    if args.command == "extract" or is_run:
+        run_extract(s.raw_dir, s.bronze_dir, force=args.force)
+
+    if args.command == "quality" or is_run:
+        results, path = run_quality(s.bronze_dir, s.reports_dir)
+        print(format_table(results))
+        print(f"\nReporte: {path}")
+        if any(r.severity == "error" for r in results):
+            return 1
+
+    if args.command == "transform" or is_run:
+        print(format_results(run_transform(s.bronze_dir, s.silver_dir)))
+
+    if args.command == "gold" or is_run:
+        for r in run_gold(s.silver_dir, s.gold_dir):
+            print(f"{r.table:<20}{r.rows:>10,}")
+
+    if args.command == "load" or (is_run and args.load):
+        # Import tardío: las etapas anteriores no necesitan el driver de PostgreSQL.
+        from olist_etl.load import format_stats, run_load
+
+        print(format_stats(run_load(s.gold_dir, s.pg_dsn)))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

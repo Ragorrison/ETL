@@ -1,0 +1,23 @@
+# PostgreSQL local para el almacén. Uso: docker compose up -d
+name: etl_olist
+
+services:
+  postgres:
+    image: postgres:16
+    container_name: etl-olist-postgres
+    environment:
+      POSTGRES_USER: olist
+      POSTGRES_PASSWORD: olist
+      POSTGRES_DB: olist
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./docker/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U olist"]
+      interval: 5s
+      retries: 10
+
+volumes:
+  pgdata:

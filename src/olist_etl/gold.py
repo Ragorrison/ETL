@@ -1,0 +1,385 @@
+"""Capa gold: modelo estrella listo para análisis.
+
+Dimensiones (una fila por llave natural, con sus atributos actuales):
+- dim_date      -> calendario con llave entera AAAAMMDD
+- dim_customer  -> la persona (customer_unique_id), no el customer_id de cada pedido
+- dim_seller    -> vendedor con su ubicación
+- dim_product   -> producto con categoría traducida y medidas
+
+Hechos:
+- fact_order_items -> grano: un ítem de un pedido (order_id + order_item_id)
+- fact_orders      -> grano: un pedido, con pagos, reseña y tiempos de entrega ya resumidos
+
+Las dimensiones salen de aquí como "foto actual". El historial (SCD tipo 2) lo arma la carga
+a PostgreSQL comparando esta foto contra lo que ya hay en el almacén (ver load.py).
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from pathlib import Path
+
+import polars as pl
+
+from olist_etl.logging_setup import log
+
+logger = logging.getLogger(__name__)
+
+SILVER_TABLES = (
+    "orders",
+    "order_items",
+    "order_payments",
+    "order_reviews",
+    "customers",
+    "sellers",
+    "products",
+    "geolocation",
+)
+
+# Diferencia máxima (en reales) aceptada entre lo pagado y lo cobrado en ítems + flete.
+PAYMENT_TOLERANCE = 1.0
+
+
+class ReconciliationError(Exception):
+    """Gold no cuadra con silver: algo se perdió o se duplicó en el modelo."""
+
+
+@dataclass
+class GoldResult:
+    table: str
+    rows: int
+    output_path: str
+
+
+def date_key(col: str) -> pl.Expr:
+    """2017-10-02 14:30 -> 20171002 (entero). Nulo si la fecha es nula."""
+    return pl.col(col).dt.strftime("%Y%m%d").cast(pl.Int32)
+
+
+# --------------------------------------------------------------------------- dimensiones
+
+
+def build_dim_date(orders: pl.DataFrame) -> pl.DataFrame:
+    cols = [
+        "order_purchase_timestamp",
+        "order_delivered_customer_date",
+        "order_estimated_delivery_date",
+    ]
+    bounds = orders.select(
+        pl.min_horizontal([pl.col(c).min() for c in cols]).alias("start"),
+        pl.max_horizontal([pl.col(c).max() for c in cols]).alias("end"),
+    ).row(0)
+    days = pl.date_range(bounds[0].date(), bounds[1].date(), interval="1d", eager=True)
+    return (
+        pl.DataFrame({"date": days})
+        .with_columns(
+            pl.col("date").dt.strftime("%Y%m%d").cast(pl.Int32).alias("date_key"),
+            pl.col("date").dt.year().alias("year"),
+            pl.col("date").dt.quarter().alias("quarter"),
+            pl.col("date").dt.month().alias("month"),
+            pl.col("date").dt.strftime("%B").alias("month_name"),
+            pl.col("date").dt.strftime("%Y-%m").alias("year_month"),
+            pl.col("date").dt.day().alias("day"),
+            pl.col("date").dt.weekday().alias("day_of_week"),  # 1 = lunes
+            pl.col("date").dt.strftime("%A").alias("day_name"),
+            (pl.col("date").dt.weekday() >= 6).alias("is_weekend"),
+        )
+        .select(
+            "date_key",
+            "date",
+            "year",
+            "quarter",
+            "month",
+            "month_name",
+            "year_month",
+            "day",
+            "day_of_week",
+            "day_name",
+            "is_weekend",
+        )
+    )
+
+
+def build_dim_customer(
+    customers: pl.DataFrame, orders: pl.DataFrame, geo: pl.DataFrame
+) -> pl.DataFrame:
+    """Una fila por persona. Si compró desde varias direcciones, queda la de su último pedido."""
+    last_address = (
+        customers.join(
+            orders.select("customer_id", "order_purchase_timestamp"), on="customer_id", how="left"
+        )
+        .sort("order_purchase_timestamp", nulls_last=False)
+        .group_by("customer_unique_id")
+        .agg(
+            pl.col("customer_zip_code_prefix").last(),
+            pl.col("customer_city").last(),
+            pl.col("customer_state").last(),
+            pl.col("customer_id").n_unique().alias("orders_count"),
+            pl.col("order_purchase_timestamp").min().alias("first_purchase_at"),
+        )
+    )
+    return (
+        last_address.join(
+            geo.select(
+                pl.col("geolocation_zip_code_prefix").alias("customer_zip_code_prefix"),
+                pl.col("geolocation_lat").alias("customer_lat"),
+                pl.col("geolocation_lng").alias("customer_lng"),
+            ),
+            on="customer_zip_code_prefix",
+            how="left",
+        )
+        .select(
+            "customer_unique_id",
+            "customer_zip_code_prefix",
+            "customer_city",
+            "customer_state",
+            "customer_lat",
+            "customer_lng",
+            "first_purchase_at",
+            "orders_count",
+        )
+        .sort("customer_unique_id")
+    )
+
+
+def build_dim_seller(sellers: pl.DataFrame, geo: pl.DataFrame) -> pl.DataFrame:
+    return (
+        sellers.join(
+            geo.select(
+                pl.col("geolocation_zip_code_prefix").alias("seller_zip_code_prefix"),
+                pl.col("geolocation_lat").alias("seller_lat"),
+                pl.col("geolocation_lng").alias("seller_lng"),
+            ),
+            on="seller_zip_code_prefix",
+            how="left",
+        )
+        .select(
+            "seller_id",
+            "seller_zip_code_prefix",
+            "seller_city",
+            "seller_state",
+            "seller_lat",
+            "seller_lng",
+        )
+        .sort("seller_id")
+    )
+
+
+def build_dim_product(products: pl.DataFrame) -> pl.DataFrame:
+    return products.select(
+        "product_id",
+        "product_category_name",
+        "product_category_name_english",
+        "product_name_length",
+        "product_description_length",
+        "product_photos_qty",
+        "product_weight_g",
+        "product_length_cm",
+        "product_height_cm",
+        "product_width_cm",
+        "product_volume_cm3",
+    ).sort("product_id")
+
+
+# --------------------------------------------------------------------------------- hechos
+
+
+def _customer_map(customers: pl.DataFrame) -> pl.DataFrame:
+    return customers.select("customer_id", "customer_unique_id")
+
+
+def build_fact_order_items(
+    items: pl.DataFrame, orders: pl.DataFrame, customers: pl.DataFrame
+) -> pl.DataFrame:
+    return (
+        items.join(
+            orders.select("order_id", "customer_id", "order_status", "order_purchase_timestamp"),
+            on="order_id",
+            how="left",
+        )
+        .join(_customer_map(customers), on="customer_id", how="left")
+        .with_columns(date_key("order_purchase_timestamp").alias("purchase_date_key"))
+        .select(
+            "order_id",
+            "order_item_id",
+            "customer_unique_id",
+            "seller_id",
+            "product_id",
+            "purchase_date_key",
+            "order_purchase_timestamp",
+            "order_status",
+            "shipping_limit_date",
+            "price",
+            "freight_value",
+            "item_total_value",
+        )
+        .sort("order_id", "order_item_id")
+    )
+
+
+def build_fact_orders(
+    orders: pl.DataFrame,
+    items: pl.DataFrame,
+    payments: pl.DataFrame,
+    reviews: pl.DataFrame,
+    customers: pl.DataFrame,
+) -> pl.DataFrame:
+    item_totals = items.group_by("order_id").agg(
+        pl.len().alias("items_count"),
+        pl.col("seller_id").n_unique().alias("sellers_count"),
+        pl.col("price").sum().round(2).alias("items_value"),
+        pl.col("freight_value").sum().round(2).alias("freight_value"),
+    )
+    payment_totals = (
+        payments.sort("payment_value", descending=True)
+        .group_by("order_id")
+        .agg(
+            pl.col("payment_value").sum().round(2).alias("payment_value"),
+            pl.col("payment_installments").max().alias("max_installments"),
+            pl.col("payment_type").first().alias("main_payment_type"),
+            pl.len().alias("payments_count"),
+        )
+    )
+    # Un pedido puede tener varias reseñas: queda la respondida más recientemente.
+    last_review = (
+        reviews.sort("review_answer_timestamp", nulls_last=False)
+        .group_by("order_id")
+        .agg(pl.col("review_score").last(), pl.col("has_comment").last())
+    )
+    return (
+        orders.join(_customer_map(customers), on="customer_id", how="left")
+        .join(item_totals, on="order_id", how="left")
+        .join(payment_totals, on="order_id", how="left")
+        .join(last_review, on="order_id", how="left")
+        .with_columns(
+            date_key("order_purchase_timestamp").alias("purchase_date_key"),
+            date_key("order_delivered_customer_date").alias("delivered_date_key"),
+            date_key("order_estimated_delivery_date").alias("estimated_date_key"),
+            pl.col("items_count").fill_null(0).cast(pl.Int32),
+            (
+                (
+                    pl.col("payment_value")
+                    - pl.col("items_value").fill_null(0)
+                    - pl.col("freight_value").fill_null(0)
+                ).abs()
+                > PAYMENT_TOLERANCE
+            )
+            .fill_null(False)
+            .alias("has_payment_mismatch"),
+        )
+        .select(
+            "order_id",
+            "customer_unique_id",
+            "purchase_date_key",
+            "delivered_date_key",
+            "estimated_date_key",
+            "order_status",
+            "order_purchase_timestamp",
+            "items_count",
+            "sellers_count",
+            "items_value",
+            "freight_value",
+            "payment_value",
+            "payments_count",
+            "max_installments",
+            "main_payment_type",
+            "review_score",
+            "has_comment",
+            "approval_hours",
+            "delivery_days",
+            "estimated_delivery_days",
+            "is_late",
+            "has_date_inconsistency",
+            "has_payment_mismatch",
+        )
+        .sort("order_id")
+    )
+
+
+# -------------------------------------------------------------------------- conciliación
+
+
+def reconcile(silver: dict[str, pl.DataFrame], gold: dict[str, pl.DataFrame]) -> dict:
+    """Comprueba que el modelo estrella no pierda ni duplique filas ni dinero."""
+    checks = {
+        "pedidos": (silver["orders"].height, gold["fact_orders"].height),
+        "items": (silver["order_items"].height, gold["fact_order_items"].height),
+        "personas": (
+            silver["customers"]["customer_unique_id"].n_unique(),
+            gold["dim_customer"].height,
+        ),
+        "ventas_centavos": (
+            round(silver["order_items"]["price"].sum() * 100),
+            round(gold["fact_order_items"]["price"].sum() * 100),
+        ),
+        "pagos_centavos": (
+            round(silver["order_payments"]["payment_value"].sum() * 100),
+            round(gold["fact_orders"]["payment_value"].sum() * 100),
+        ),
+    }
+    failed = {k: v for k, v in checks.items() if v[0] != v[1]}
+    if failed:
+        raise ReconciliationError(f"Gold no cuadra con silver: {failed}")
+
+    orphans = {
+        "items_sin_producto": gold["fact_order_items"]
+        .join(gold["dim_product"], on="product_id", how="anti")
+        .height,
+        "items_sin_vendedor": gold["fact_order_items"]
+        .join(gold["dim_seller"], on="seller_id", how="anti")
+        .height,
+        "pedidos_sin_cliente": gold["fact_orders"]
+        .join(gold["dim_customer"], on="customer_unique_id", how="anti")
+        .height,
+        "pedidos_sin_fecha": gold["fact_orders"]
+        .join(gold["dim_date"], left_on="purchase_date_key", right_on="date_key", how="anti")
+        .height,
+    }
+    if any(orphans.values()):
+        raise ReconciliationError(f"Llaves huérfanas en gold: {orphans}")
+    return {k: v[1] for k, v in checks.items()}
+
+
+# ------------------------------------------------------------------------------ orquesta
+
+
+def build_gold(silver: dict[str, pl.DataFrame]) -> dict[str, pl.DataFrame]:
+    s = silver
+    return {
+        "dim_date": build_dim_date(s["orders"]),
+        "dim_customer": build_dim_customer(s["customers"], s["orders"], s["geolocation"]),
+        "dim_seller": build_dim_seller(s["sellers"], s["geolocation"]),
+        "dim_product": build_dim_product(s["products"]),
+        "fact_order_items": build_fact_order_items(s["order_items"], s["orders"], s["customers"]),
+        "fact_orders": build_fact_orders(
+            s["orders"], s["order_items"], s["order_payments"], s["order_reviews"], s["customers"]
+        ),
+    }
+
+
+def read_silver(silver_dir: Path) -> dict[str, pl.DataFrame]:
+    missing = [t for t in SILVER_TABLES if not (silver_dir / f"{t}.parquet").exists()]
+    if missing:
+        raise FileNotFoundError(
+            f"Faltan tablas en silver: {missing}. Corre primero: python -m olist_etl transform"
+        )
+    return {t: pl.read_parquet(silver_dir / f"{t}.parquet") for t in SILVER_TABLES}
+
+
+def run_gold(silver_dir: Path, gold_dir: Path) -> list[GoldResult]:
+    gold_dir.mkdir(parents=True, exist_ok=True)
+    silver = read_silver(silver_dir)
+    gold = build_gold(silver)
+    totals = reconcile(silver, gold)
+    log(logger, "conciliación silver vs gold correcta", **totals)
+
+    results = []
+    for name, df in gold.items():
+        out = gold_dir / f"{name}.parquet"
+        tmp = out.with_suffix(".parquet.tmp")
+        df.write_parquet(tmp, compression="zstd")
+        tmp.replace(out)
+        results.append(GoldResult(name, df.height, str(out)))
+        log(logger, "tabla gold escrita", table=name, rows=df.height)
+    return results

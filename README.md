@@ -1,0 +1,160 @@
+# ETL_OLIST
+
+Pipeline ETL en Python sobre el dataset público [Brazilian E-Commerce by Olist](https://www.kaggle.com/datasets/olistbr/brazilian-ecommerce): unos 100 mil pedidos reales (2016-2018) repartidos en 9 tablas relacionadas.
+
+En este proyecto la transformación ocurre **en Python (Polars) antes de cargar** al almacén. El proyecto hermano `ELT_OLIST` resuelve el mismo problema al revés: carga los datos crudos y transforma dentro del motor con dbt.
+
+## Arquitectura
+
+```
+CSV Kaggle ─► [Extract] ─► bronze ─► [Quality] ─► [Transform] ─► silver ─► [Gold] ─► gold ─► [Load] ─► PostgreSQL
+ data/raw     contratos    Parquet    reglas        limpieza       Parquet   estrella  Parquet   upserts     olist_dw
+              SHA-256      + linaje   reporte JSON  y tipado                 + concil.           SCD tipo 2
+```
+
+| Fase | Módulo | Qué garantiza |
+|---|---|---|
+| 1. Extracción y calidad | `extract.py`, `contracts.py`, `quality.py` | Nada entra sin cumplir su contrato |
+| 2. Silver | `transform.py` | Datos limpios y tipados, mismo grano del origen |
+| 3. Gold y carga | `gold.py`, `load.py`, `sql/schema.sql` | Modelo estrella conciliado, carga idempotente con historia |
+
+## Modelo de origen
+
+| Tabla | Grano (llave) | Notas |
+|---|---|---|
+| orders | order_id | 5 fechas del ciclo del pedido |
+| order_items | order_id + order_item_id | precio y flete por ítem |
+| order_payments | order_id + payment_sequential | un pedido puede pagarse con varios medios |
+| order_reviews | review_id + order_id | review_id se repite en el origen |
+| customers | customer_id | `customer_unique_id` identifica a la persona real |
+| products | product_id | columnas con "lenght" mal escrito en el origen |
+| sellers | seller_id | |
+| geolocation | sin llave confiable | muchas filas repetidas por código postal |
+| category_translation | product_category_name | trae BOM y le faltan categorías |
+
+## Cómo ejecutarlo (Windows / PowerShell)
+
+```powershell
+python -m venv .venv
+.venv\Scripts\Activate.ps1
+pip install -e ".[dev]"
+copy .env.example .env
+
+# 1. Descarga el zip de Kaggle y descomprime los 9 CSV en data\raw\
+# 2. Levanta PostgreSQL (crea también la base olist_test para las pruebas)
+docker compose up -d
+
+python -m olist_etl run --load    # extract + quality + transform + gold + load
+
+# Pruebas (las de PostgreSQL se omiten si no defines la variable)
+$env:OLIST_TEST_PG_DSN = "postgresql://olist:olist@localhost:5432/olist_test"
+pytest -q
+```
+
+Comandos: `extract [--force]`, `quality`, `transform`, `gold`, `load`, `run [--force] [--load]`.
+
+## Decisiones de diseño
+
+- **Contratos de datos** (`contracts.py`): tipos, llaves, nulos y llaves foráneas declarados en un solo lugar. No se infieren tipos.
+- **Códigos postales como texto** para no perder ceros iniciales.
+- **Idempotencia por hash**: si un CSV no cambió, no se reprocesa.
+- **Escritura atómica** del Parquet (archivo temporal y reemplazo).
+- **Linaje por fila**: `_batch_id`, `_source_file`, `_source_sha256`, `_ingested_at`.
+- **Severidad en calidad**: los problemas conocidos del origen son advertencias; las violaciones del contrato son errores y detienen el pipeline (código de salida 1).
+- **Logs JSON estructurados** y **CI** en GitHub Actions con lint, formato y pruebas contra un PostgreSQL real.
+
+## Hallazgos de la fase 1 sobre los datos reales
+
+- 9 CSV (126 MB) quedan en 35 MB de Parquet con zstd; 1,55 millones de filas en total.
+- Sin errores de contrato: llaves primarias, nulos, fechas y llaves foráneas en orden.
+- Advertencias que se tratan en silver:
+  - geolocation: 280.009 filas repetidas exactas (sobre 1.000.163).
+  - order_payments: 2 pagos con tarjeta y 0 cuotas, y 3 pagos con tipo `not_defined`.
+  - products: 2 categorías sin traducción (`pc_gamer`, `portateis_cozinha_e_preparadores_de_alimentos`).
+  - order_reviews: 814 `review_id` repetidos en pedidos distintos.
+- Segunda corrida sin cambios en los CSV: las 9 tablas se omiten (idempotencia comprobada).
+
+## Fase 2: capa silver
+
+`transform.py` deja cada tabla limpia y tipada, con el mismo grano del origen:
+
+| Problema en bronze | Tratamiento en silver |
+|---|---|
+| Fechas como texto | `Datetime`; se agregan `delivery_days`, `estimated_delivery_days`, `approval_hours` e `is_late` |
+| Secuencias de fechas imposibles | Se marcan con `has_date_inconsistency` (no se borran) |
+| Pagos con 0 cuotas | Pasan a 1 cuota y se marcan con `installments_fixed` |
+| Columnas `lenght` mal escritas | Se renombran a `length` |
+| 2 categorías sin traducción | Traducción manual documentada (`is_manual = true`) |
+| Productos sin categoría | `sem_categoria` / `unknown` |
+| Ciudades con tildes y espacios | Sin tildes, minúsculas y un solo espacio |
+| Comentarios con saltos de línea | Texto en una sola línea, `has_comment` |
+| Geolocalización repetida | Una coordenada por código postal (mediana de los puntos dentro de Brasil) |
+
+Resultados con los datos reales (1,3 s en total):
+
+- geolocation pasa de 1.000.163 filas a 19.010 códigos postales; se descartan 42 puntos fuera de Brasil.
+- 8,11 % de los pedidos entregados llegaron después de la fecha estimada; la mediana de entrega es 10,2 días.
+- 23 pedidos tienen fechas en un orden imposible.
+- 610 productos no tienen categoría; 2 pagos se corrigieron de 0 a 1 cuota.
+- 279 de 99.441 clientes tienen un código postal sin coordenada en geolocation.
+
+## Fase 3: modelo estrella y carga a PostgreSQL
+
+### Modelo
+
+```
+                 dim_date
+                    │
+dim_customer ── fact_orders            (grano: un pedido)
+     │
+     └──────── fact_order_items ── dim_product   (grano: un ítem de un pedido)
+                    │
+                dim_seller
+```
+
+- **dim_customer** usa `customer_unique_id` (la persona). Olist crea un `customer_id` nuevo en cada pedido, así que usarlo como cliente inflaría la base de clientes de 96.096 a 99.441.
+- **fact_orders** resume por pedido: ítems, valor, flete, pagos, medio de pago principal, última reseña, tiempos de entrega, atraso y banderas de calidad (`has_payment_mismatch`, `has_date_inconsistency`).
+- **Conciliación silver vs gold** (`gold.reconcile`): mismo número de pedidos, ítems y personas; mismas ventas y pagos al centavo; ninguna llave huérfana. Si algo no cuadra, el pipeline se detiene.
+
+### Carga (`load.py`)
+
+- **Una sola transacción por corrida**: si algo falla, el almacén queda como estaba.
+- **COPY a tablas temporales de staging** con los mismos tipos del destino.
+- **SCD tipo 2** en clientes, vendedores y productos, con dos tipos de atributo:
+  - tipo 2 (dirección, categoría, medidas): un cambio cierra la versión actual y crea otra;
+  - tipo 1 (número de pedidos, fotos del anuncio): se actualiza sin crear historia.
+- **Join "point in time"**: cada hecho apunta a la versión de la dimensión que estaba vigente en la fecha de compra. Si un cliente se muda, sus pedidos viejos conservan la dirección vieja.
+- **Upserts en hechos** (`ON CONFLICT DO UPDATE`) que solo reescriben filas cuyo `row_hash` cambió.
+- **Conciliación gold vs almacén** al final de cada carga y registro en `etl_load_log`.
+
+### Resultados con los datos reales
+
+| Tabla | Filas |
+|---|---|
+| fact_order_items | 112.650 |
+| fact_orders | 99.441 |
+| dim_customer | 96.096 |
+| dim_product | 32.951 |
+| dim_seller | 3.095 |
+| dim_date | 800 |
+
+- Gold se construye en 1 s; la primera carga a PostgreSQL tarda unos 12 s.
+- **Segunda carga con los mismos datos: 0 inserciones, 0 actualizaciones** (idempotencia comprobada).
+- Las pruebas de integración comprueban el SCD tipo 2: al cambiar la ciudad de un cliente se cierra 1 versión, se crea 1 nueva y su pedido de 2017 sigue mostrando la ciudad anterior.
+
+Primeras consultas sobre el almacén:
+
+- Ventas por año: 2016 R$ 49.786 · 2017 R$ 6,16 M · 2018 R$ 7,39 M.
+- Categorías con más ventas: health_beauty, watches_gifts y bed_bath_table.
+- Los pedidos que llegan tarde tienen una reseña promedio de **2,57**, contra **4,29** de los que llegan a tiempo.
+- Roraima (RR) es el estado con entregas más lentas: 29,4 días en promedio.
+- 1.022 pedidos tienen una diferencia de más de R$ 1 entre lo pagado y lo cobrado (marcados con `has_payment_mismatch`).
+
+## Hoja de ruta
+
+- [x] Fase 1: extracción, contratos, calidad, pruebas y CI
+- [x] Fase 2: capa silver (tipado de fechas, limpieza, deduplicación, geolocalización por código postal)
+- [x] Fase 3: modelo estrella en gold y carga a PostgreSQL con upserts y SCD tipo 2
+- [ ] Fase 4: orquestación con Prefect, reintentos y cargas incrementales
+- [ ] Fase 5: analítica (GMV, ticket promedio, cohortes, RFM, cumplimiento de entregas)
+- [ ] Fase 6: Docker, observabilidad y documentación de decisiones (ADR)

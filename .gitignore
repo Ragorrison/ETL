@@ -1,0 +1,22 @@
+# Datos: nunca se suben al repo
+data/raw/*
+!data/raw/.gitkeep
+data/bronze/
+data/silver/
+data/gold/
+data/reports/
+*.zip
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Entorno y editores
+.env
+.vscode/
+.idea/
