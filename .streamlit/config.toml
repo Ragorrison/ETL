@@ -1,0 +1,10 @@
+[server]
+# Solo visible en este equipo, no en la red local.
+address = "localhost"
+
+[browser]
+gatherUsageStats = false
+
+[theme]
+base = "light"
+primaryColor = "#257de0"

@@ -2,7 +2,7 @@
 
 Cómo funciona cada corrida (todo en UNA transacción: o queda todo o no queda nada):
 
-1. Crea el esquema si no existe (sql/schema.sql es idempotente).
+1. Crea el esquema si no existe (sql/schema.sql) y actualiza las vistas (sql/views.sql).
 2. Sube cada tabla gold a una tabla temporal de staging con COPY (rápido, sin INSERT fila a fila).
 3. Dimensiones con SCD tipo 2. Vendedores y productos se comparan contra el almacén:
    - si cambió un atributo tipo 2 (p. ej. la dirección) se cierra la versión actual
@@ -211,8 +211,8 @@ def _hash(alias: str, cols) -> sql.Composed:
 
 
 def apply_schema(conn: psycopg.Connection) -> None:
-    ddl = files("olist_etl").joinpath("sql/schema.sql").read_text(encoding="utf-8")
-    conn.execute(ddl)
+    for script in ("schema.sql", "views.sql"):
+        conn.execute(files("olist_etl").joinpath("sql", script).read_text(encoding="utf-8"))
     conn.execute(sql.SQL("SET search_path TO {}").format(sql.Identifier(SCHEMA)))
 
 

@@ -1,5 +1,7 @@
 # ETL_OLIST
 
+![Dashboard de ventas](docs/dashboard.png)
+
 Pipeline ETL en Python sobre el dataset público [Brazilian E-Commerce by Olist](https://www.kaggle.com/datasets/olistbr/brazilian-ecommerce): unos 100 mil pedidos reales (2016-2018) repartidos en 9 tablas relacionadas.
 
 En este proyecto la transformación ocurre **en Python (Polars) antes de cargar** al almacén. El proyecto hermano `ELT_OLIST` resuelve el mismo problema al revés: carga los datos crudos y transforma dentro del motor con dbt.
@@ -18,6 +20,7 @@ CSV Kaggle ─► [Extract] ─► bronze ─► [Quality] ─► [Transform] �
 | 2. Silver | `transform.py` | Datos limpios y tipados, mismo grano del origen |
 | 3. Gold y carga | `gold.py`, `load.py`, `sql/schema.sql` | Modelo estrella conciliado, carga idempotente con historia |
 | 4. Orquestación e incremental | `flow.py`, `incremental.py`, `simulate.py` | Los fallos pasajeros se reintentan; solo se procesan los pedidos que cambiaron |
+| 5. Analítica | `sql/views.sql`, `dashboard/app.py` | Una sola definición de cada métrica, para todas las herramientas |
 
 ## Modelo de origen
 
@@ -53,6 +56,14 @@ pytest -q
 ```
 
 Comandos: `extract [--force]`, `quality`, `transform`, `gold [--force]`, `load [--force]`, `run [--force] [--load]`, `flow [--force] [--load]` (igual que `run`, con Prefect), `simulate --until AAAA-MM-DD`.
+
+### Dashboard
+
+Necesita el almacén cargado con `python -m olist_etl flow --load`:
+
+```powershell
+streamlit run dashboard/app.py    # se abre en http://localhost:8501
+```
 
 ### Verlo paso a paso en un notebook
 
@@ -153,7 +164,7 @@ dim_customer ── fact_orders            (grano: un pedido)
 - **Segunda carga con los mismos datos: 0 inserciones, 0 actualizaciones** (idempotencia comprobada).
 - Los 99.441 pedidos apuntan a la misma dirección que traen en el origen. Guardar solo la última dirección de cada cliente dejaba 272 pedidos con una equivocada, 43 de ellos en otro estado.
 
-Primeras consultas sobre el almacén:
+Primeras consultas sobre el almacén (todos los pedidos, incluidos los cancelados):
 
 - Ventas por año: 2016 R$ 49.786 · 2017 R$ 6,16 M · 2018 R$ 7,39 M.
 - Categorías con más ventas: health_beauty, watches_gifts y bed_bath_table.
@@ -223,11 +234,37 @@ Resultados con los datos reales, en cortes sucesivos:
 
 Los hechos y el historial de direcciones quedan **iguales, fila por fila, a los de una sola carga completa**.
 
+## Fase 5: analítica
+
+### Vistas (`sql/views.sql`)
+
+Se actualizan en cada carga. Una **venta** es un ítem de un pedido que no se canceló ni quedó sin stock, sin contar el flete.
+
+| Vista | Qué responde |
+|---|---|
+| `v_orders` | Un pedido por fila con su estado, región y si cuenta como venta |
+| `v_sales`, `v_category_sales` | Ventas y pedidos por mes, lugar y categoría |
+| `v_deliveries` | Entregas a tiempo y tarde, días de entrega y reseñas |
+| `v_cohorts` | Cuántas personas vuelven a comprar N meses después |
+| `v_rfm` | Segmento de cada cliente según recencia, frecuencia y monto |
+
+Las vistas con mes y lugar solo traen cantidades sumables. Los promedios y porcentajes se calculan después de filtrar, porque promediar promedios da resultados incorrectos.
+
+La frecuencia del RFM no se divide en quintiles como es habitual: el 97 % de los clientes compró una sola vez.
+
+### Resultados con los datos reales
+
+- **Ventas:** R$ 13,49 M en 98.199 pedidos, con un ticket promedio de R$ 137,42.
+- **Recompra:** solo el 3,0 % de los 94.983 clientes compró más de una vez.
+- **Entregas:** el 8,1 % llegó tarde. El Nordeste es la región con más atrasos (14,3 %), el doble que el Sur (7,1 %).
+- **Peor mes** (entre enero de 2017 y agosto de 2018): el 21 % de los pedidos comprados en marzo de 2018 llegó tarde.
+- **Clientes por recuperar:** quienes compraron una vez, gastaron mucho y llevan más de 6 meses sin volver son el 22,5 % de los clientes y el 42,2 % de las ventas.
+
 ## Hoja de ruta
 
 - [x] Fase 1: extracción, contratos, calidad, pruebas y CI
 - [x] Fase 2: capa silver (tipado de fechas, limpieza, deduplicación, geolocalización por código postal)
 - [x] Fase 3: modelo estrella en gold y carga a PostgreSQL con upserts y SCD tipo 2
 - [x] Fase 4: orquestación con Prefect, reintentos y cargas incrementales
-- [ ] Fase 5: analítica (GMV, ticket promedio, cohortes, RFM, cumplimiento de entregas)
+- [x] Fase 5: analítica (GMV, ticket promedio, cohortes, RFM, cumplimiento de entregas) y dashboard
 - [ ] Fase 6: Docker, observabilidad y documentación de decisiones (ADR)
