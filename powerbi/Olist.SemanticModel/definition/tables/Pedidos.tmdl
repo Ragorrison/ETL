@@ -1,0 +1,162 @@
+/// Un pedido por fila, con la ubicación del cliente cuando compró.
+table Pedidos
+	lineageTag: 76689a4a-e78b-5b93-89b2-b8f6215f9423
+
+	/// Precio de los ítems, sin flete, de pedidos que no se cancelaron ni quedaron sin stock.
+	measure Ventas = CALCULATE ( SUM ( Items[Precio] ), Pedidos[Es venta] = TRUE () )
+		formatString: "R$" #,0.00
+		lineageTag: 27f0158d-cfab-5e12-9604-272add71adc7
+
+	/// Pedidos que cuentan como venta.
+	measure 'Pedidos vendidos' = CALCULATE ( DISTINCTCOUNT ( Items[order_id] ), Pedidos[Es venta] = TRUE () )
+		formatString: #,0
+		lineageTag: c8930ae0-ddb6-54ce-a832-cd4a0808e275
+
+	/// Ventas entre pedidos vendidos.
+	measure 'Ticket promedio' = DIVIDE ( [Ventas], [Pedidos vendidos] )
+		formatString: "R$" #,0.00
+		lineageTag: 393db466-9839-51cf-8093-a09f6d6023ea
+
+	/// Flete por pedido vendido.
+	measure 'Flete promedio' = DIVIDE ( CALCULATE ( SUM ( Items[Flete] ), Pedidos[Es venta] = TRUE () ), [Pedidos vendidos] )
+		formatString: "R$" #,0.00
+		lineageTag: 9dcc8671-5f8e-5b01-bca1-ff6e821850b0
+
+	/// Pedidos entregados con fecha de entrega conocida.
+	measure 'Pedidos entregados' = CALCULATE ( COUNTROWS ( Pedidos ), Pedidos[Situación] = "delivered", KEEPFILTERS ( NOT ISBLANK ( Pedidos[Entrega] ) ) )
+		formatString: #,0
+		lineageTag: 59fcc14c-0463-5429-9c01-76b1bc7ba242
+
+	/// Entregados después de la fecha prometida.
+	measure 'Entregados tarde' = CALCULATE ( [Pedidos entregados], KEEPFILTERS ( Pedidos[Entrega] = "Tarde" ) )
+		formatString: #,0
+		lineageTag: 374adb84-22c6-51a4-b0d2-51bcf8d0a5a4
+
+	/// Parte de los pedidos entregados que llegó tarde.
+	measure '% entregados tarde' = DIVIDE ( [Entregados tarde], [Pedidos entregados] )
+		formatString: 0.0%
+		lineageTag: 14ad2a40-a3b4-5b76-b915-74420b8cf500
+
+	/// Promedio de días entre la compra y la entrega.
+	measure 'Días de entrega' = CALCULATE ( AVERAGE ( Pedidos[Días hasta la entrega] ), Pedidos[Situación] = "delivered", KEEPFILTERS ( NOT ISBLANK ( Pedidos[Entrega] ) ) )
+		formatString: 0.0
+		lineageTag: 289967a3-ba2c-51fc-95ee-a2bcdae51924
+
+	/// Pedidos entregados en los que el cliente dejó calificación.
+	measure 'Pedidos con reseña' = CALCULATE ( [Pedidos entregados], KEEPFILTERS ( NOT ISBLANK ( Pedidos[Calificación] ) ) )
+		formatString: #,0
+		lineageTag: b5cb11dd-9908-5bfe-8a56-5199c1ea9e7b
+
+	/// De 1 a 5, en pedidos entregados.
+	measure 'Calificación promedio' = CALCULATE ( AVERAGE ( Pedidos[Calificación] ), Pedidos[Situación] = "delivered", KEEPFILTERS ( NOT ISBLANK ( Pedidos[Entrega] ) ) )
+		formatString: 0.00
+		lineageTag: 5559c645-964b-537f-9a25-fed24ed52f74
+
+	/// Reparto de las calificaciones dentro de cada grupo.
+	measure '% de reseñas' = DIVIDE ( [Pedidos con reseña], CALCULATE ( [Pedidos con reseña], REMOVEFILTERS ( Pedidos[Calificación] ) ) )
+		formatString: 0%
+		lineageTag: f498c2c2-3476-5c18-b0e7-81f0fb23c7f6
+
+	column order_id
+		dataType: string
+		isHidden
+		isKey
+		lineageTag: 52b482f4-b552-5aa4-8157-884778b09614
+		summarizeBy: none
+		sourceColumn: order_id
+
+		annotation SummarizationSetBy = User
+
+	column customer_unique_id
+		dataType: string
+		isHidden
+		lineageTag: 4227f3c3-3c8d-56ef-9581-e6d2ef3b4037
+		summarizeBy: none
+		sourceColumn: customer_unique_id
+
+		annotation SummarizationSetBy = User
+
+	column 'Fecha de compra'
+		dataType: dateTime
+		formatString: dd/mm/yyyy
+		lineageTag: 4169ca84-c442-5c59-9989-7f14af455f8b
+		summarizeBy: none
+		sourceColumn: Fecha de compra
+
+		annotation SummarizationSetBy = User
+
+		annotation UnderlyingDateTimeDataType = Date
+
+	column Estado
+		dataType: string
+		lineageTag: df100043-8f74-555c-86e7-2ccabfa9c361
+		summarizeBy: none
+		sourceColumn: Estado
+
+		annotation SummarizationSetBy = User
+
+	column Región
+		dataType: string
+		lineageTag: 72739c35-c83a-5d96-b260-23257c77a15b
+		summarizeBy: none
+		sourceColumn: Región
+
+		annotation SummarizationSetBy = User
+
+	column Situación
+		dataType: string
+		lineageTag: 6bb88499-d31c-5bc8-9f2c-e12f7d515497
+		summarizeBy: none
+		sourceColumn: Situación
+
+		annotation SummarizationSetBy = User
+
+	column 'Es venta'
+		dataType: boolean
+		lineageTag: 4f782344-27c6-5f23-89c9-c2b3ff4ad974
+		summarizeBy: none
+		sourceColumn: Es venta
+
+		annotation SummarizationSetBy = User
+
+	column Calificación
+		dataType: int64
+		formatString: 0
+		lineageTag: 42aa9a5f-fb3a-5dec-b8de-538ec85f0d1f
+		summarizeBy: none
+		sourceColumn: Calificación
+
+		annotation SummarizationSetBy = User
+
+	column 'Días hasta la entrega'
+		dataType: double
+		isHidden
+		lineageTag: adefa4ee-7e8f-5c57-a2dc-012d5f3a6425
+		summarizeBy: none
+		sourceColumn: Días hasta la entrega
+
+		annotation SummarizationSetBy = User
+
+	column Entrega
+		dataType: string
+		lineageTag: 842837dd-011a-5e05-a395-568c55334042
+		summarizeBy: none
+		sourceColumn: Entrega
+
+		annotation SummarizationSetBy = User
+
+	partition Pedidos = m
+		mode: import
+		source =
+				let
+				    Servicio = PostgreSQL.Database(Servidor, Base),
+				    Origen = Servicio{[Schema = "olist_dw", Item = "v_orders"]}[Data],
+				    Columnas = Table.SelectColumns(Origen, {"order_id", "customer_unique_id", "order_purchase_timestamp", "state", "region", "order_status", "is_sale", "review_score", "delivery_days", "is_late"}),
+				    Entrega = Table.TransformColumns(Columnas, {{"is_late", each if _ = null then null else if Logical.From(_) then "Tarde" else "A tiempo", type text}}),
+				    Fecha = Table.TransformColumns(Entrega, {{"order_purchase_timestamp", each DateTime.Date(DateTime.From(_, "en-US")), type date}}),
+				    Tipos = Table.TransformColumnTypes(Fecha, {{"order_id", type text}, {"customer_unique_id", type text}, {"order_purchase_timestamp", type date}, {"state", type text}, {"region", type text}, {"order_status", type text}, {"is_sale", type logical}, {"review_score", Int64.Type}, {"delivery_days", type number}, {"is_late", type text}}, "en-US"),
+				    Nombres = Table.RenameColumns(Tipos, {{"order_purchase_timestamp", "Fecha de compra"}, {"state", "Estado"}, {"region", "Región"}, {"order_status", "Situación"}, {"is_sale", "Es venta"}, {"review_score", "Calificación"}, {"delivery_days", "Días hasta la entrega"}, {"is_late", "Entrega"}})
+				in
+				    Nombres
+
+	annotation PBI_ResultType = Table

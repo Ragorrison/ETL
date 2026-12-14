@@ -1,0 +1,87 @@
+/// Un cliente por fila, con su segmento RFM.
+table Clientes
+	lineageTag: b5571a52-1af7-56ff-a84d-3183cef0b86c
+
+	/// Personas con al menos una venta.
+	measure 'Número de clientes' = COUNTROWS ( Clientes )
+		formatString: #,0
+		lineageTag: d951978b-3b90-5970-8978-0a1ae10d2dad
+
+	/// Clientes con dos o más pedidos.
+	measure '% que volvió a comprar' = DIVIDE ( CALCULATE ( COUNTROWS ( Clientes ), Clientes[Compras] >= 2 ), COUNTROWS ( Clientes ) )
+		formatString: 0.0%
+		lineageTag: 9fae256e-3de4-5a6a-82bd-a43da3db679b
+
+	/// Ventas entre número de clientes.
+	measure 'Gasto por cliente' = DIVIDE ( SUM ( Clientes[Gasto] ), COUNTROWS ( Clientes ) )
+		formatString: "R$" #,0.00
+		lineageTag: be47eba5-6e25-59b2-8e1b-3b59a33ab51a
+
+	/// Peso del segmento en el número de clientes.
+	measure '% de clientes' = DIVIDE ( COUNTROWS ( Clientes ), CALCULATE ( COUNTROWS ( Clientes ), REMOVEFILTERS ( Clientes[Segmento] ) ) )
+		formatString: 0.0%
+		lineageTag: 85a74015-1ae3-56f5-bc9e-28e3ae708b48
+
+	/// Peso del segmento en las ventas.
+	measure '% de ventas' = DIVIDE ( SUM ( Clientes[Gasto] ), CALCULATE ( SUM ( Clientes[Gasto] ), REMOVEFILTERS ( Clientes[Segmento] ) ) )
+		formatString: 0.0%
+		lineageTag: 6473f642-2801-5bd7-89af-f3a9fb7c1e43
+
+	column customer_unique_id
+		dataType: string
+		isHidden
+		isKey
+		lineageTag: c6909486-d35b-5701-981f-889b7b6e855a
+		summarizeBy: none
+		sourceColumn: customer_unique_id
+
+		annotation SummarizationSetBy = User
+
+	column 'Días desde la última compra'
+		dataType: int64
+		formatString: 0
+		lineageTag: 3f6b439e-7cac-5f18-a1e7-d6e9e3fae14e
+		summarizeBy: none
+		sourceColumn: Días desde la última compra
+
+		annotation SummarizationSetBy = User
+
+	column Compras
+		dataType: int64
+		formatString: 0
+		lineageTag: 86092d01-55b1-5ca3-b325-b02099149c5f
+		summarizeBy: none
+		sourceColumn: Compras
+
+		annotation SummarizationSetBy = User
+
+	column Gasto
+		dataType: decimal
+		isHidden
+		lineageTag: e85d38f4-f362-5023-b48d-7c482c57cef7
+		summarizeBy: none
+		sourceColumn: Gasto
+
+		annotation SummarizationSetBy = User
+
+	column Segmento
+		dataType: string
+		lineageTag: 7e1682c4-397e-543d-8d83-5a4a8f21fd75
+		summarizeBy: none
+		sourceColumn: Segmento
+
+		annotation SummarizationSetBy = User
+
+	partition Clientes = m
+		mode: import
+		source =
+				let
+				    Servicio = PostgreSQL.Database(Servidor, Base),
+				    Origen = Servicio{[Schema = "olist_dw", Item = "v_rfm"]}[Data],
+				    Columnas = Table.SelectColumns(Origen, {"customer_unique_id", "recency_days", "frequency", "monetary", "segment"}),
+				    Tipos = Table.TransformColumnTypes(Columnas, {{"customer_unique_id", type text}, {"recency_days", Int64.Type}, {"frequency", Int64.Type}, {"monetary", Currency.Type}, {"segment", type text}}, "en-US"),
+				    Nombres = Table.RenameColumns(Tipos, {{"recency_days", "Días desde la última compra"}, {"frequency", "Compras"}, {"monetary", "Gasto"}, {"segment", "Segmento"}})
+				in
+				    Nombres
+
+	annotation PBI_ResultType = Table

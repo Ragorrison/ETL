@@ -1,0 +1,45 @@
+/// Productos con su categoría.
+table Productos
+	lineageTag: e012f707-1b05-5f3d-8133-b6083822d34a
+
+	column product_sk
+		dataType: int64
+		isHidden
+		isKey
+		formatString: 0
+		lineageTag: 7ba2be8e-9eea-5695-b2dd-41e871c5e348
+		summarizeBy: none
+		sourceColumn: product_sk
+
+		annotation SummarizationSetBy = User
+
+	column product_id
+		dataType: string
+		isHidden
+		lineageTag: 24f78988-f50b-5b9e-a493-cb64290ecde3
+		summarizeBy: none
+		sourceColumn: product_id
+
+		annotation SummarizationSetBy = User
+
+	column Categoría
+		dataType: string
+		lineageTag: ce462b72-17a8-5598-913c-7b27c7b4647e
+		summarizeBy: none
+		sourceColumn: Categoría
+
+		annotation SummarizationSetBy = User
+
+	partition Productos = m
+		mode: import
+		source =
+				let
+				    Servicio = PostgreSQL.Database(Servidor, Base),
+				    Origen = Servicio{[Schema = "olist_dw", Item = "dim_product"]}[Data],
+				    Columnas = Table.SelectColumns(Origen, {"product_sk", "product_id", "product_category_name_english"}),
+				    Tipos = Table.TransformColumnTypes(Columnas, {{"product_sk", Int64.Type}, {"product_id", type text}, {"product_category_name_english", type text}}, "en-US"),
+				    Nombres = Table.RenameColumns(Tipos, {{"product_category_name_english", "Categoría"}})
+				in
+				    Nombres
+
+	annotation PBI_ResultType = Table

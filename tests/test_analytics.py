@@ -1,14 +1,14 @@
-"""Pruebas de las vistas de analítica y del dashboard, con el mini-Olist en PostgreSQL."""
+"""Pruebas de las vistas de analítica y de lo que usa Power BI, con el mini-Olist en PostgreSQL."""
 
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 
 import psycopg
 import pytest
 
-from olist_etl.config import get_settings
 from olist_etl.extract import run_extract
 from olist_etl.gold import run_gold
 from olist_etl.load import run_load
@@ -16,7 +16,7 @@ from olist_etl.transform import run_transform
 
 DSN = os.getenv("OLIST_TEST_PG_DSN")
 pytestmark = pytest.mark.skipif(not DSN, reason="OLIST_TEST_PG_DSN no definido")
-APP = Path(__file__).parents[1] / "dashboard" / "app.py"
+TABLES = Path(__file__).parents[1] / "powerbi/Olist.SemanticModel/definition/tables"
 
 
 @pytest.fixture
@@ -89,47 +89,16 @@ def test_todos_los_estados_tienen_region(query):
     assert [s for s in VALID_STATES if f"'{s}'" not in ddl] == []
 
 
-@pytest.fixture
-def app(monkeypatch):
-    testing = pytest.importorskip("streamlit.testing.v1")
-    import streamlit as st
-
-    def run(dsn: str):
-        monkeypatch.setenv("OLIST_PG_DSN", dsn)
-        get_settings.cache_clear()
-        st.cache_data.clear()
-        return testing.AppTest.from_file(str(APP), default_timeout=60).run()
-
-    yield run
-    get_settings.cache_clear()
-
-
-def test_dashboard_muestra_las_tres_vistas(query, app):
-    at = app(DSN)
-    assert not at.exception
-    assert [m.value for m in at.metric][:3] == ["R$ 139,99", "2", "R$ 70,00"]
-
-    at.multiselect[0].select("Sudeste").run()
-    assert not at.exception
-
-    at.segmented_control[0].set_value("Entregas").run()
-    assert not at.exception
-    assert at.metric[1].value == "50,0 %"
-
-    at.segmented_control[0].set_value("Clientes").run()
-    assert not at.exception
-    assert at.metric[1].value == "100,0 %"
-
-
-def test_dashboard_sin_base_de_datos_explica_que_hacer(app):
-    at = app("postgresql://olist:olist@localhost:1/nada")
-    assert not at.exception
-    assert "docker compose up -d" in at.error[0].value
-
-
-def test_dashboard_sin_vistas_explica_que_hacer(app):
-    with psycopg.connect(DSN, autocommit=True) as conn:
-        conn.execute("DROP SCHEMA IF EXISTS olist_dw CASCADE")
-    at = app(DSN)
-    assert not at.exception
-    assert "flow --load" in at.error[0].value
+def test_power_bi_usa_columnas_que_existen(query):
+    """Si una vista cambia de columnas, el reporte fallaría al actualizar: mejor enterarse aquí."""
+    files = sorted(TABLES.glob("*.tmdl"))
+    assert files
+    for file in files:
+        text = file.read_text(encoding="utf-8")
+        source = re.search(r'Item = "(\w+)"', text)[1]
+        used = re.findall(r'"(\w+)"', re.search(r"SelectColumns\(Origen, \{(.+?)\}", text)[1])
+        rows = query(
+            "SELECT attname FROM pg_attribute "
+            f"WHERE attrelid = '{source}'::regclass AND attnum > 0 AND NOT attisdropped"
+        )
+        assert set(used) <= {name for (name,) in rows}, file.name

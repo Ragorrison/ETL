@@ -1,0 +1,68 @@
+/// De quienes compraron por primera vez en un mes, cuántos volvieron N meses después.
+table Cohortes
+	lineageTag: 0d7afbc0-dfd3-5607-9b47-9076a5a0ad45
+
+	/// Parte del grupo que compró de nuevo ese mes.
+	measure Recompra = DIVIDE ( SUM ( Cohortes[Volvieron] ), SUM ( Cohortes[Personas] ) )
+		formatString: 0.00%
+		lineageTag: 806fa5cd-81db-57f1-b983-426f21aeadc4
+
+	column 'Primera compra'
+		dataType: string
+		lineageTag: e1b92c00-8410-5bad-8cb3-b8d4b87e67f2
+		summarizeBy: none
+		sourceColumn: Primera compra
+
+		annotation SummarizationSetBy = User
+
+	column 'Mes de actividad'
+		dataType: string
+		lineageTag: c2a72ea7-4f54-5c73-b67e-ff3adacc61c4
+		summarizeBy: none
+		sourceColumn: Mes de actividad
+
+		annotation SummarizationSetBy = User
+
+	column 'Meses después'
+		dataType: int64
+		formatString: 0
+		lineageTag: f5146688-ee5f-509c-82e6-92b647380ed7
+		summarizeBy: none
+		sourceColumn: Meses después
+
+		annotation SummarizationSetBy = User
+
+	column Personas
+		dataType: int64
+		isHidden
+		formatString: 0
+		lineageTag: a9216087-4627-5fe5-8f90-519e1869eee4
+		summarizeBy: none
+		sourceColumn: Personas
+
+		annotation SummarizationSetBy = User
+
+	column Volvieron
+		dataType: int64
+		isHidden
+		formatString: 0
+		lineageTag: 2bcc8e51-47bb-52e3-ac3a-8167b9e197e5
+		summarizeBy: none
+		sourceColumn: Volvieron
+
+		annotation SummarizationSetBy = User
+
+	partition Cohortes = m
+		mode: import
+		source =
+				let
+				    Servicio = PostgreSQL.Database(Servidor, Base),
+				    Origen = Servicio{[Schema = "olist_dw", Item = "v_cohorts"]}[Data],
+				    Columnas = Table.SelectColumns(Origen, {"cohort", "activity_month", "month_number", "cohort_size", "customers"}),
+				    Meses = Table.TransformColumns(Columnas, {{"cohort", each Date.ToText(Date.From(_, "en-US"), "yyyy-MM"), type text}, {"activity_month", each Date.ToText(Date.From(_, "en-US"), "yyyy-MM"), type text}}),
+				    Tipos = Table.TransformColumnTypes(Meses, {{"cohort", type text}, {"activity_month", type text}, {"month_number", Int64.Type}, {"cohort_size", Int64.Type}, {"customers", Int64.Type}}, "en-US"),
+				    Nombres = Table.RenameColumns(Tipos, {{"cohort", "Primera compra"}, {"activity_month", "Mes de actividad"}, {"month_number", "Meses después"}, {"cohort_size", "Personas"}, {"customers", "Volvieron"}})
+				in
+				    Nombres
+
+	annotation PBI_ResultType = Table

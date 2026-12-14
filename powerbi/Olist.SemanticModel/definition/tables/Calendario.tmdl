@@ -1,0 +1,56 @@
+/// Una fila por día.
+table Calendario
+	lineageTag: 5ba6de23-90ec-58de-94d0-27c844448104
+	dataCategory: Time
+
+	column Fecha
+		dataType: dateTime
+		isKey
+		formatString: dd/mm/yyyy
+		lineageTag: f58c9f4c-d682-5db6-85be-5c3adb1b74f1
+		summarizeBy: none
+		sourceColumn: Fecha
+
+		annotation SummarizationSetBy = User
+
+		annotation UnderlyingDateTimeDataType = Date
+
+	column Año
+		dataType: int64
+		formatString: 0
+		lineageTag: 7d2b6591-86bf-569e-ad2b-397302dd7ee7
+		summarizeBy: none
+		sourceColumn: Año
+
+		annotation SummarizationSetBy = User
+
+	column Trimestre
+		dataType: int64
+		formatString: 0
+		lineageTag: fb15a365-0184-57b2-a02e-f8b4953a6571
+		summarizeBy: none
+		sourceColumn: Trimestre
+
+		annotation SummarizationSetBy = User
+
+	column Mes
+		dataType: string
+		lineageTag: d91735e1-1773-5ccb-827e-f8a6c822aa5d
+		summarizeBy: none
+		sourceColumn: Mes
+
+		annotation SummarizationSetBy = User
+
+	partition Calendario = m
+		mode: import
+		source =
+				let
+				    Servicio = PostgreSQL.Database(Servidor, Base),
+				    Origen = Servicio{[Schema = "olist_dw", Item = "dim_date"]}[Data],
+				    Columnas = Table.SelectColumns(Origen, {"date", "year", "quarter", "year_month"}),
+				    Tipos = Table.TransformColumnTypes(Columnas, {{"date", type date}, {"year", Int64.Type}, {"quarter", Int64.Type}, {"year_month", type text}}, "en-US"),
+				    Nombres = Table.RenameColumns(Tipos, {{"date", "Fecha"}, {"year", "Año"}, {"quarter", "Trimestre"}, {"year_month", "Mes"}})
+				in
+				    Nombres
+
+	annotation PBI_ResultType = Table

@@ -1,0 +1,19 @@
+model Model
+	culture: es-ES
+	defaultPowerBIDataSourceVersion: powerBI_V3
+	discourageImplicitMeasures
+	sourceQueryCulture: es-CO
+	dataAccessOptions
+		legacyRedirects
+		returnErrorValuesAsNull
+
+annotation __PBI_TimeIntelligenceEnabled = 0
+
+annotation PBI_QueryOrder = ["Servidor","Base","Pedidos","Items","Productos","Calendario","Clientes","Cohortes"]
+
+ref table Pedidos
+ref table Items
+ref table Productos
+ref table Calendario
+ref table Clientes
+ref table Cohortes

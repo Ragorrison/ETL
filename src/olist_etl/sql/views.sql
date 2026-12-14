@@ -1,4 +1,4 @@
--- Vistas de analítica: una sola definición de cada métrica para el dashboard, el notebook
+-- Vistas de analítica: una sola definición de cada métrica para Power BI, el notebook
 -- o cualquier herramienta de BI. Se crean o actualizan en cada carga.
 --
 -- Venta: ítems de pedidos que no se cancelaron ni quedaron sin stock (unavailable).

@@ -21,3 +21,7 @@ venv/
 .env
 .vscode/
 .idea/
+
+# Power BI: datos y ajustes locales
+**/.pbi/localSettings.json
+**/.pbi/cache.abf

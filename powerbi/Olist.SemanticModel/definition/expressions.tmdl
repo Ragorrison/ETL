@@ -1,0 +1,11 @@
+/// Dirección y puerto de PostgreSQL.
+expression Servidor = "localhost:5432" meta [IsParameterQuery = true, Type = "Text", IsParameterQueryRequired = true]
+	lineageTag: cda67cf6-4d9d-5958-ba7c-6886b53c56b6
+
+	annotation PBI_ResultType = Text
+
+/// Nombre de la base de datos.
+expression Base = "olist" meta [IsParameterQuery = true, Type = "Text", IsParameterQueryRequired = true]
+	lineageTag: b67fd347-1cc4-55f5-bb5c-7089616c5861
+
+	annotation PBI_ResultType = Text

@@ -1,6 +1,6 @@
 # ETL_OLIST
 
-![Dashboard de ventas](docs/dashboard.png)
+![Reporte de Power BI: ventas](docs/powerbi-ventas.png)
 
 Pipeline ETL en Python sobre el dataset público [Brazilian E-Commerce by Olist](https://www.kaggle.com/datasets/olistbr/brazilian-ecommerce): unos 100 mil pedidos reales (2016-2018) repartidos en 9 tablas relacionadas.
 
@@ -20,7 +20,7 @@ CSV Kaggle ─► [Extract] ─► bronze ─► [Quality] ─► [Transform] �
 | 2. Silver | `transform.py` | Datos limpios y tipados, mismo grano del origen |
 | 3. Gold y carga | `gold.py`, `load.py`, `sql/schema.sql` | Modelo estrella conciliado, carga idempotente con historia |
 | 4. Orquestación e incremental | `flow.py`, `incremental.py`, `simulate.py` | Los fallos pasajeros se reintentan; solo se procesan los pedidos que cambiaron |
-| 5. Analítica | `sql/views.sql`, `dashboard/app.py` | Una sola definición de cada métrica, para todas las herramientas |
+| 5. Analítica | `sql/views.sql`, `powerbi/Olist.pbip` | Una sola definición de cada métrica, para todas las herramientas |
 
 ## Modelo de origen
 
@@ -57,13 +57,26 @@ pytest -q
 
 Comandos: `extract [--force]`, `quality`, `transform`, `gold [--force]`, `load [--force]`, `run [--force] [--load]`, `flow [--force] [--load]` (igual que `run`, con Prefect), `simulate --until AAAA-MM-DD`.
 
-### Dashboard
+### Reporte en Power BI
 
-Necesita el almacén cargado con `python -m olist_etl flow --load`:
+[`powerbi/Olist.pbip`](powerbi/Olist.pbip) tiene tres páginas: ventas, [entregas](docs/powerbi-entregas.png) y [clientes](docs/powerbi-clientes.png). Está guardado como proyecto de Power BI, es decir, en archivos de texto, así que cada cambio del modelo o de las medidas se ve en Git.
 
-```powershell
-streamlit run dashboard/app.py    # se abre en http://localhost:8501
-```
+1. Carga el almacén, que también crea las vistas que usa el reporte: `python -m olist_etl flow --load`
+2. Abre `powerbi/Olist.pbip` con Power BI Desktop. Sale el aviso de que las tablas no tienen datos: es normal, el repositorio no los incluye.
+3. Pulsa **Actualizar** (Refresh). La primera vez pide credenciales: elige **Base de datos**, usuario `olist` y contraseña `olist`. Si avisa de que la conexión no está cifrada, acepta: la base está en tu propio equipo.
+
+Si aparece "A cyclic reference was encountered during evaluation", cierra el mensaje y vuelve a actualizar. Ocurre a veces, no deja datos a medias y las consultas no tienen ningún ciclo.
+
+| Tabla | Origen | Una fila es |
+|---|---|---|
+| Pedidos | `v_orders` | un pedido (aquí están las medidas de ventas y entregas) |
+| Items | `fact_order_items` | un ítem de un pedido |
+| Productos | `dim_product` | un producto |
+| Calendario | `dim_date` | un día |
+| Clientes | `v_rfm` | un cliente con su segmento |
+| Cohortes | `v_cohorts` | un grupo de clientes en un mes (sin relación con las demás) |
+
+Para usar otro servidor o base, cambia los parámetros `Servidor` y `Base` en **Transformar datos**.
 
 ### Verlo paso a paso en un notebook
 
@@ -266,5 +279,5 @@ La frecuencia del RFM no se divide en quintiles como es habitual: el 97 % de los
 - [x] Fase 2: capa silver (tipado de fechas, limpieza, deduplicación, geolocalización por código postal)
 - [x] Fase 3: modelo estrella en gold y carga a PostgreSQL con upserts y SCD tipo 2
 - [x] Fase 4: orquestación con Prefect, reintentos y cargas incrementales
-- [x] Fase 5: analítica (GMV, ticket promedio, cohortes, RFM, cumplimiento de entregas) y dashboard
+- [x] Fase 5: analítica (GMV, ticket promedio, cohortes, RFM, cumplimiento de entregas) y reporte en Power BI
 - [ ] Fase 6: Docker, observabilidad y documentación de decisiones (ADR)

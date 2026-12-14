@@ -1,0 +1,15 @@
+relationship f4f80ea3-6651-5042-9827-ac55b687f23f
+	fromColumn: Items.order_id
+	toColumn: Pedidos.order_id
+
+relationship c612c333-11fc-55a1-ac43-9fb2b869eddc
+	fromColumn: Items.product_sk
+	toColumn: Productos.product_sk
+
+relationship e736c433-f0f2-5f34-a8cd-b37a85f879c7
+	fromColumn: Pedidos.'Fecha de compra'
+	toColumn: Calendario.Fecha
+
+relationship 73e5a1e0-1280-53a4-9865-f434359bcba3
+	fromColumn: Pedidos.customer_unique_id
+	toColumn: Clientes.customer_unique_id

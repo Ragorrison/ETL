@@ -1,0 +1,52 @@
+/// Un ítem de un pedido por fila.
+table Items
+	lineageTag: 51c2b93c-2e35-551b-9626-3f71c9bd422e
+
+	column order_id
+		dataType: string
+		isHidden
+		lineageTag: 3d59a502-b616-5cce-9412-94ecfeb92969
+		summarizeBy: none
+		sourceColumn: order_id
+
+		annotation SummarizationSetBy = User
+
+	column product_sk
+		dataType: int64
+		isHidden
+		formatString: 0
+		lineageTag: 39fb9ae6-c6b5-5dfb-9708-00130f88a339
+		summarizeBy: none
+		sourceColumn: product_sk
+
+		annotation SummarizationSetBy = User
+
+	column Precio
+		dataType: decimal
+		lineageTag: 7e64edd2-9264-5d97-942e-08639c9b9066
+		summarizeBy: none
+		sourceColumn: Precio
+
+		annotation SummarizationSetBy = User
+
+	column Flete
+		dataType: decimal
+		lineageTag: ea561d5e-90d0-5cae-8930-0e662d370ab7
+		summarizeBy: none
+		sourceColumn: Flete
+
+		annotation SummarizationSetBy = User
+
+	partition Items = m
+		mode: import
+		source =
+				let
+				    Servicio = PostgreSQL.Database(Servidor, Base),
+				    Origen = Servicio{[Schema = "olist_dw", Item = "fact_order_items"]}[Data],
+				    Columnas = Table.SelectColumns(Origen, {"order_id", "product_sk", "price", "freight_value"}),
+				    Tipos = Table.TransformColumnTypes(Columnas, {{"order_id", type text}, {"product_sk", Int64.Type}, {"price", Currency.Type}, {"freight_value", Currency.Type}}, "en-US"),
+				    Nombres = Table.RenameColumns(Tipos, {{"price", "Precio"}, {"freight_value", "Flete"}})
+				in
+				    Nombres
+
+	annotation PBI_ResultType = Table
