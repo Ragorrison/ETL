@@ -17,6 +17,7 @@ CSV Kaggle ─► [Extract] ─► bronze ─► [Quality] ─► [Transform] �
 | 1. Extracción y calidad | `extract.py`, `contracts.py`, `quality.py` | Nada entra sin cumplir su contrato |
 | 2. Silver | `transform.py` | Datos limpios y tipados, mismo grano del origen |
 | 3. Gold y carga | `gold.py`, `load.py`, `sql/schema.sql` | Modelo estrella conciliado, carga idempotente con historia |
+| 4. Orquestación | `flow.py` | Los fallos pasajeros se reintentan, los errores de datos detienen el flujo |
 
 ## Modelo de origen
 
@@ -51,7 +52,7 @@ $env:OLIST_TEST_PG_DSN = "postgresql://olist:olist@localhost:5432/olist_test"
 pytest -q
 ```
 
-Comandos: `extract [--force]`, `quality`, `transform`, `gold`, `load`, `run [--force] [--load]`.
+Comandos: `extract [--force]`, `quality`, `transform`, `gold`, `load`, `run [--force] [--load]`, `flow [--force] [--load]` (igual que `run`, con Prefect).
 
 ## Decisiones de diseño
 
@@ -150,11 +151,31 @@ Primeras consultas sobre el almacén:
 - Roraima (RR) es el estado con entregas más lentas: 29,4 días en promedio.
 - 1.022 pedidos tienen una diferencia de más de R$ 1 entre lo pagado y lo cobrado (marcados con `has_payment_mismatch`).
 
+## Fase 4: orquestación con Prefect (en curso)
+
+`flow.py` ejecuta las mismas etapas que `run`, cada una como una tarea de Prefect:
+
+```powershell
+python -m olist_etl flow --load
+```
+
+| Tarea | Reintentos | Espera |
+|---|---|---|
+| extract, quality, transform, gold | 2 | 5 y 15 s |
+| load | 3 | 5, 15 y 45 s |
+
+- **Solo se reintentan fallos pasajeros**: archivo bloqueado por otro programa, PostgreSQL caído, deadlock. Los errores de contrato, calidad o conciliación detienen el flujo al primer intento.
+- **La conexión a PostgreSQL no es un parámetro del flujo**, porque Prefect guarda y muestra los parámetros.
+- Sin configuración extra, Prefect usa un servidor temporal. Para ver las corridas en el navegador (http://127.0.0.1:4200), deja `prefect server start` abierto en otra terminal y define `$env:PREFECT_API_URL = "http://127.0.0.1:4200/api"` antes de correr el flujo.
+
 ## Hoja de ruta
 
 - [x] Fase 1: extracción, contratos, calidad, pruebas y CI
 - [x] Fase 2: capa silver (tipado de fechas, limpieza, deduplicación, geolocalización por código postal)
 - [x] Fase 3: modelo estrella en gold y carga a PostgreSQL con upserts y SCD tipo 2
-- [ ] Fase 4: orquestación con Prefect, reintentos y cargas incrementales
+- [ ] Fase 4: orquestación con Prefect
+  - [x] Flujo con reintentos
+  - [ ] Programación de corridas
+  - [ ] Cargas incrementales
 - [ ] Fase 5: analítica (GMV, ticket promedio, cohortes, RFM, cumplimiento de entregas)
 - [ ] Fase 6: Docker, observabilidad y documentación de decisiones (ADR)

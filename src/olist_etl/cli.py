@@ -2,11 +2,14 @@
 
 Etapas en orden: extract -> quality -> transform -> gold -> load.
 `run` ejecuta las cuatro primeras; con --load también carga a PostgreSQL.
+`flow` hace lo mismo que `run`, orquestado con Prefect y con reintentos.
 """
 
 from __future__ import annotations
 
 import argparse
+import logging
+import os
 import sys
 
 from olist_etl.config import get_settings
@@ -31,10 +34,28 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--force", action="store_true")
     p_run.add_argument("--load", action="store_true", help="además carga a PostgreSQL")
 
+    p_flow = sub.add_parser("flow", help="igual que run, orquestado con Prefect (reintentos)")
+    p_flow.add_argument("--force", action="store_true")
+    p_flow.add_argument("--load", action="store_true", help="además carga a PostgreSQL")
+
     args = parser.parse_args(argv)
     s = get_settings()
     setup_logging(s.log_level)
     is_run = args.command == "run"
+
+    if args.command == "flow":
+        # Sin estadísticas de uso de Prefect, salvo que el entorno diga otra cosa.
+        # Debe ir antes del import, que es cuando Prefect lee su configuración.
+        os.environ.setdefault("PREFECT_SERVER_ANALYTICS_ENABLED", "false")
+        os.environ.setdefault("DO_NOT_TRACK", "1")
+
+        # Import tardío: Prefect es una dependencia opcional y tarda en importarse.
+        from olist_etl.flow import olist_flow
+
+        # Prefect habla con su API por HTTP: sin esto, cada petición sale como una línea de log.
+        logging.getLogger("httpx").setLevel(logging.WARNING)
+        state = olist_flow(force=args.force, load=args.load, return_state=True)
+        return 0 if state.is_completed() else 1
 
     if args.command == "extract" or is_run:
         run_extract(s.raw_dir, s.bronze_dir, force=args.force)
