@@ -16,6 +16,7 @@ dependencies = [
 
 [project.optional-dependencies]
 orchestration = ["prefect>=3.1"]
+notebook = ["ipykernel>=6", "matplotlib>=3.9"]
 dev = ["etl-olist[orchestration]", "pytest>=8", "ruff>=0.6"]
 
 [project.scripts]

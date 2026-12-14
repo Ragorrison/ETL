@@ -54,6 +54,15 @@ pytest -q
 
 Comandos: `extract [--force]`, `quality`, `transform`, `gold`, `load`, `run [--force] [--load]`, `flow [--force] [--load]` (igual que `run`, con Prefect).
 
+### Verlo paso a paso en un notebook
+
+[`notebooks/pipeline.ipynb`](notebooks/pipeline.ipynb) recorre cada capa con tablas y gráficos, usando las mismas funciones de `src/`.
+
+```powershell
+pip install -e ".[dev,notebook]"
+code notebooks\pipeline.ipynb    # elige el kernel de .venv y pulsa "Run All"
+```
+
 ## Decisiones de diseño
 
 - **Contratos de datos** (`contracts.py`): tipos, llaves, nulos y llaves foráneas declarados en un solo lugar. No se infieren tipos.
