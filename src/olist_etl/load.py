@@ -4,11 +4,13 @@ Cómo funciona cada corrida (todo en UNA transacción: o queda todo o no queda n
 
 1. Crea el esquema si no existe (sql/schema.sql es idempotente).
 2. Sube cada tabla gold a una tabla temporal de staging con COPY (rápido, sin INSERT fila a fila).
-3. Dimensiones con SCD tipo 2:
+3. Dimensiones con SCD tipo 2. Vendedores y productos se comparan contra el almacén:
    - si cambió un atributo tipo 2 (p. ej. la dirección) se cierra la versión actual
      (valid_to = momento de la carga) y se inserta una versión nueva;
    - si solo cambió un atributo tipo 1 (p. ej. número de pedidos) se actualiza en el lugar;
    - si la llave es nueva se inserta con valid_from = 1900-01-01.
+   Los clientes ya traen su historial desde gold: el almacén se iguala a ese historial y los
+   hechos que apuntaban a otra versión se reasignan.
 4. Hechos con upsert (INSERT ... ON CONFLICT DO UPDATE): solo se reescriben las filas cuyo
    contenido cambió (comparando row_hash). Cada hecho se une a la versión de la dimensión que
    estaba vigente en la fecha de compra (join "point in time").
@@ -55,6 +57,7 @@ class DimSpec:
     sk: str
     scd2: tuple[str, ...]  # cambios aquí crean una versión nueva
     scd1: tuple[str, ...] = ()  # cambios aquí se sobrescriben en la versión actual
+    from_source: bool = False  # gold ya trae las versiones con su vigencia
 
 
 @dataclass(frozen=True)
@@ -86,6 +89,7 @@ DIMS = (
             "customer_lng",
         ),
         scd1=("first_purchase_at", "orders_count"),
+        from_source=True,
     ),
     DimSpec(
         "dim_seller",
@@ -162,6 +166,8 @@ FACTS = (
         lookups=(CUSTOMER,),
     ),
 )
+
+HISTORY_DIMS = tuple(d.table for d in DIMS if d.from_source)
 
 DATE_COLUMNS = (
     "date_key",
@@ -313,6 +319,94 @@ def load_scd2(
     return stats
 
 
+def load_history(
+    conn: psycopg.Connection, spec: DimSpec, df: pl.DataFrame, run_id: str
+) -> LoadStats:
+    """Iguala las versiones del almacén a las de gold. Una versión es (llave natural, valid_from).
+
+    Las que sobran quedan con vigencia vacía para que ningún hecho las use; remove_void_versions
+    las borra cuando sus hechos ya se reasignaron.
+    """
+    stg = f"stg_{spec.table}"
+    attrs = spec.scd2 + spec.scd1
+    validity = ("valid_from", "valid_to", "is_current")
+    stage(conn, stg, df.select(spec.natural_key, *attrs, *validity), like=spec.table)
+    stats = LoadStats(spec.table, df.height)
+    synced = (*attrs, "valid_to", "is_current")
+    names = {
+        "d": sql.Identifier(spec.table),
+        "s": sql.Identifier(stg),
+        "nk": sql.Identifier(spec.natural_key),
+        "h": _hash("s", spec.scd2),
+        "sets": sql.SQL(", ").join(
+            sql.SQL("{c} = s.{c}").format(c=sql.Identifier(c)) for c in synced
+        ),
+        "tcols": _prefixed("t", synced),
+        "scols": _prefixed("s", synced),
+    }
+
+    conn.execute(
+        sql.SQL(
+            "UPDATE {d} t SET valid_to = valid_from, is_current = false "
+            "WHERE EXISTS (SELECT 1 FROM {s} s WHERE s.{nk} = t.{nk}) AND NOT EXISTS "
+            "(SELECT 1 FROM {s} s WHERE s.{nk} = t.{nk} AND s.valid_from = t.valid_from)"
+        ).format(**names)
+    )
+    # Primero se cierran versiones: solo puede haber una actual por llave.
+    update = (
+        "UPDATE {d} t SET {sets}, row_hash = {h} FROM {s} s "
+        "WHERE t.{nk} = s.{nk} AND t.valid_from = s.valid_from AND "
+    )
+    cur = conn.execute(sql.SQL(update + "t.is_current AND NOT s.is_current").format(**names))
+    stats.closed = cur.rowcount
+    cur = conn.execute(
+        sql.SQL(update + "({tcols}) IS DISTINCT FROM ({scols})").format(**names),
+    )
+    stats.updated = cur.rowcount
+    cols = (spec.natural_key, *attrs, *validity)
+    cur = conn.execute(
+        sql.SQL(
+            "INSERT INTO {d} ({cols}, row_hash, loaded_run_id) SELECT {vals}, {h}, %s FROM {s} s "
+            "WHERE NOT EXISTS (SELECT 1 FROM {d} t "
+            "WHERE t.{nk} = s.{nk} AND t.valid_from = s.valid_from)"
+        ).format(**names, cols=_ids(cols), vals=_prefixed("s", cols)),
+        [run_id],
+    )
+    stats.inserted = cur.rowcount
+    return stats
+
+
+def reassign_facts(conn: psycopg.Connection) -> int:
+    """Apunta cada hecho a la versión vigente en su fecha, aunque el pedido no haya cambiado."""
+    total = 0
+    for fact in FACTS:
+        for lk in fact.lookups:
+            if lk.dim not in HISTORY_DIMS:
+                continue
+            cur = conn.execute(
+                sql.SQL(
+                    "UPDATE {f} f SET {sk} = n.{sk}, updated_at = now() FROM {d} o, {d} n "
+                    "WHERE o.{sk} = f.{sk} AND n.{nk} = o.{nk} AND n.{sk} <> f.{sk} "
+                    "AND f.{asof} >= n.valid_from AND f.{asof} < n.valid_to"
+                ).format(
+                    f=sql.Identifier(fact.table),
+                    d=sql.Identifier(lk.dim),
+                    sk=sql.Identifier(lk.sk),
+                    nk=sql.Identifier(lk.natural_key),
+                    asof=sql.Identifier(fact.as_of),
+                )
+            )
+            total += cur.rowcount
+    return total
+
+
+def remove_void_versions(conn: psycopg.Connection) -> None:
+    for dim in HISTORY_DIMS:
+        conn.execute(
+            sql.SQL("DELETE FROM {} WHERE valid_to = valid_from").format(sql.Identifier(dim))
+        )
+
+
 # --------------------------------------------------------------------------------- hechos
 
 
@@ -445,6 +539,13 @@ def reconcile_warehouse(conn: psycopg.Connection, gold: dict[str, pl.DataFrame])
         ),
     }
     for dim in DIMS:
+        if dim.from_source:
+            checks[f"{dim.table}.versiones"] = (
+                gold[dim.table].height,
+                f"SELECT count(*) FROM {dim.table} "
+                f"WHERE {dim.natural_key} IN (SELECT {dim.natural_key} FROM stg_{dim.table})",
+            )
+            continue
         checks[f"{dim.table}.versiones_actuales"] = (
             gold[dim.table].height,
             f"SELECT count(*) FROM {dim.table} JOIN stg_{dim.table} USING ({dim.natural_key}) "
@@ -514,7 +615,14 @@ def run_load(
         timings = []
         for step in (
             lambda: load_dim_date(conn, gold["dim_date"]),
-            *[lambda d=d: load_scd2(conn, d, gold[d.table], run_id, load_ts) for d in DIMS],
+            *[
+                lambda d=d: (
+                    load_history(conn, d, gold[d.table], run_id)
+                    if d.from_source
+                    else load_scd2(conn, d, gold[d.table], run_id, load_ts)
+                )
+                for d in DIMS
+            ],
             *[lambda f=f: load_fact(conn, f, delta[f.table], run_id) for f in FACTS],
         ):
             started = datetime.now(UTC)
@@ -523,6 +631,10 @@ def run_load(
             results.append(stats)
             log(logger, "tabla cargada", run_id=run_id, **stats.__dict__)
 
+        reassigned = reassign_facts(conn)
+        if reassigned:
+            log(logger, "hechos reasignados a otra versión", run_id=run_id, filas=reassigned)
+        remove_void_versions(conn)
         save_state(conn, current, changes)
         totals = reconcile_warehouse(conn, gold)
         log(logger, "conciliación gold vs almacén correcta", run_id=run_id, **totals)

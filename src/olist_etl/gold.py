@@ -1,8 +1,9 @@
 """Capa gold: modelo estrella listo para análisis.
 
-Dimensiones (una fila por llave natural, con sus atributos actuales):
+Dimensiones (una fila por llave natural, salvo dim_customer):
 - dim_date      -> calendario con llave entera AAAAMMDD
-- dim_customer  -> la persona (customer_unique_id), no el customer_id de cada pedido
+- dim_customer  -> la persona (customer_unique_id), no el customer_id de cada pedido, con una
+  fila por cada dirección que ha usado
 - dim_seller    -> vendedor con su ubicación
 - dim_product   -> producto con categoría traducida y medidas
 
@@ -10,8 +11,9 @@ Hechos:
 - fact_order_items -> grano: un ítem de un pedido (order_id + order_item_id)
 - fact_orders      -> grano: un pedido, con pagos, reseña y tiempos de entrega ya resumidos
 
-Las dimensiones salen de aquí como "foto actual". El historial (SCD tipo 2) lo arma la carga
-a PostgreSQL comparando esta foto contra lo que ya hay en el almacén (ver load.py).
+El historial de direcciones de los clientes sale de sus pedidos. Vendedores y productos salen
+como "foto actual", porque el origen no dice cuándo cambiaron: su historial (SCD tipo 2) lo arma
+la carga a PostgreSQL comparando la foto contra lo que ya hay en el almacén (ver load.py).
 
 Los hechos se calculan solo para los pedidos nuevos o modificados y se unen a los que ya
 estaban en gold. Las dimensiones se calculan completas: son pequeñas y dependen de todo el
@@ -23,6 +25,7 @@ from __future__ import annotations
 import hashlib
 import logging
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 import polars as pl
@@ -45,6 +48,10 @@ SILVER_TABLES = (
 
 FACT_KEYS = {"fact_order_items": ["order_id", "order_item_id"], "fact_orders": ["order_id"]}
 STATE_NAME = "_order_state.parquet"
+
+# Vigencia de la primera y de la última versión de una dimensión con historial.
+FIRST_VERSION = datetime(1900, 1, 1)
+OPEN_VERSION = datetime(9999, 12, 31)
 
 # Diferencia máxima (en reales) aceptada entre lo pagado y lo cobrado en ítems + flete.
 PAYMENT_TOLERANCE = 1.0
@@ -113,23 +120,39 @@ def build_dim_date(orders: pl.DataFrame) -> pl.DataFrame:
 def build_dim_customer(
     customers: pl.DataFrame, orders: pl.DataFrame, geo: pl.DataFrame
 ) -> pl.DataFrame:
-    """Una fila por persona. Si compró desde varias direcciones, queda la de su último pedido."""
-    last_address = (
+    """Una fila por persona y dirección, en el orden en que las fue usando.
+
+    Cada pedido trae la dirección de esa compra, así que el historial sale de los datos: una
+    versión vale desde el primer pedido con esa dirección hasta que aparece otra distinta.
+    """
+    address = ["customer_zip_code_prefix", "customer_city", "customer_state"]
+    person = "customer_unique_id"
+    purchases = (
         customers.join(
             orders.select("customer_id", "order_purchase_timestamp"), on="customer_id", how="left"
         )
-        .sort("order_purchase_timestamp", nulls_last=False)
-        .group_by("customer_unique_id")
-        .agg(
-            pl.col("customer_zip_code_prefix").last(),
-            pl.col("customer_city").last(),
-            pl.col("customer_state").last(),
-            pl.col("customer_id").n_unique().alias("orders_count"),
-            pl.col("order_purchase_timestamp").min().alias("first_purchase_at"),
+        .sort(person, "order_purchase_timestamp", "customer_id")
+        .with_columns(
+            pl.col("customer_id").n_unique().over(person).alias("orders_count"),
+            pl.col("order_purchase_timestamp").min().over(person).alias("first_purchase_at"),
         )
     )
+    is_first = pl.col(person).ne_missing(pl.col(person).shift())
+    moved = pl.any_horizontal([pl.col(c).ne_missing(pl.col(c).shift()) for c in address])
     return (
-        last_address.join(
+        purchases.with_columns(is_first.alias("is_first"))
+        .filter(pl.col("is_first") | moved)
+        .with_columns(
+            pl.when("is_first")
+            .then(pl.lit(FIRST_VERSION))
+            .otherwise("order_purchase_timestamp")
+            .alias("valid_from")
+        )
+        .with_columns(
+            pl.col("valid_from").shift(-1).over(person).fill_null(OPEN_VERSION).alias("valid_to")
+        )
+        .with_columns((pl.col("valid_to") == OPEN_VERSION).alias("is_current"))
+        .join(
             geo.select(
                 pl.col("geolocation_zip_code_prefix").alias("customer_zip_code_prefix"),
                 pl.col("geolocation_lat").alias("customer_lat"),
@@ -139,16 +162,17 @@ def build_dim_customer(
             how="left",
         )
         .select(
-            "customer_unique_id",
-            "customer_zip_code_prefix",
-            "customer_city",
-            "customer_state",
+            person,
+            *address,
             "customer_lat",
             "customer_lng",
             "first_purchase_at",
             "orders_count",
+            "valid_from",
+            "valid_to",
+            "is_current",
         )
-        .sort("customer_unique_id")
+        .sort(person, "valid_from")
     )
 
 
@@ -317,7 +341,7 @@ def reconcile(silver: dict[str, pl.DataFrame], gold: dict[str, pl.DataFrame]) ->
         "items": (silver["order_items"].height, gold["fact_order_items"].height),
         "personas": (
             silver["customers"]["customer_unique_id"].n_unique(),
-            gold["dim_customer"].height,
+            gold["dim_customer"].filter("is_current").height,
         ),
         "ventas_centavos": (
             round(silver["order_items"]["price"].sum() * 100),

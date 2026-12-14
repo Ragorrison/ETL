@@ -61,34 +61,85 @@ def test_segunda_carga_no_cambia_nada(dirs):
     assert all(v == (0, 0, 0) for v in s.values()), s
 
 
-def test_scd2_cambio_de_direccion_crea_version(dirs):
+def test_scd2_cambio_de_vendedor_crea_version(dirs):
     run_load(dirs["gold"], DSN)
 
-    # El cliente u1 se muda a Campinas: cambia un atributo tipo 2.
-    path = dirs["silver"] / "customers.parquet"
-    customers = pl.read_parquet(path).with_columns(
-        pl.when(pl.col("customer_unique_id") == "u1")
-        .then(pl.lit("campinas"))
-        .otherwise(pl.col("customer_city"))
-        .alias("customer_city")
-    )
-    customers.write_parquet(path)
+    # El origen no dice cuándo se mudó el vendedor: la versión nueva vale desde la carga.
+    path = dirs["silver"] / "sellers.parquet"
+    pl.read_parquet(path).with_columns(pl.lit("santos").alias("seller_city")).write_parquet(path)
     run_gold(dirs["silver"], dirs["gold"])
 
     s = stats(run_load(dirs["gold"], DSN))
-    assert s["dim_customer"] == (1, 0, 1)  # 1 versión cerrada, 1 nueva
-    versions = query(
-        "SELECT customer_city, is_current, valid_to < '9999-12-31' AS closed "
-        "FROM dim_customer WHERE customer_unique_id = 'u1' ORDER BY customer_sk"
-    )
-    assert versions == [("sao paulo", False, True), ("campinas", True, False)]
+    assert s["dim_seller"] == (1, 0, 1)  # 1 versión cerrada, 1 nueva
+    assert query("SELECT seller_city, is_current FROM dim_seller ORDER BY seller_sk") == [
+        ("campinas", False),
+        ("santos", True),
+    ]
+    # Las ventas de 2017 siguen apuntando al vendedor como era entonces.
+    assert query(
+        "SELECT DISTINCT seller_city FROM fact_order_items JOIN dim_seller USING (seller_sk)"
+    ) == [("campinas",)]
 
-    # El pedido de 2017 sigue apuntando a la dirección que tenía cuando compró.
-    city_at_purchase = query(
-        "SELECT c.customer_city FROM fact_orders f "
-        "JOIN dim_customer c USING (customer_sk) WHERE f.order_id = 'o1'"
-    )
-    assert city_at_purchase == [("sao paulo",)]
+
+CITY_BY_ORDER = (
+    "SELECT f.order_id, c.customer_city FROM fact_orders f "
+    "JOIN dim_customer c USING (customer_sk) ORDER BY 1"
+)
+
+
+def second_order_same_person(dirs) -> None:
+    """o2 pasa a ser de u1, que en 2018 compra desde otra ciudad."""
+    path = dirs["silver"] / "customers.parquet"
+    pl.read_parquet(path).with_columns(pl.lit("u1").alias("customer_unique_id")).write_parquet(path)
+    run_gold(dirs["silver"], dirs["gold"])
+
+
+def test_cada_pedido_conserva_su_direccion(dirs):
+    second_order_same_person(dirs)
+    run_load(dirs["gold"], DSN)
+    assert query(CITY_BY_ORDER) == [("o1", "sao paulo"), ("o2", "rio de janeiro")]
+    assert query(
+        "SELECT customer_city, is_current, valid_from::date::text FROM dim_customer ORDER BY 3"
+    ) == [("sao paulo", False, "1900-01-01"), ("rio de janeiro", True, "2018-01-15")]
+
+
+def test_corrige_un_almacen_cargado_con_solo_la_ultima_direccion(dirs):
+    second_order_same_person(dirs)
+    run_load(dirs["gold"], DSN)
+    with psycopg.connect(DSN) as conn:  # así lo dejaba la versión anterior del pipeline
+        conn.execute("SET search_path TO olist_dw")
+        last = "(SELECT customer_sk FROM dim_customer WHERE is_current)"
+        conn.execute(f"UPDATE fact_orders SET customer_sk = {last}")
+        conn.execute(f"UPDATE fact_order_items SET customer_sk = {last}")
+        conn.execute("DELETE FROM dim_customer WHERE NOT is_current")
+        conn.execute("UPDATE dim_customer SET valid_from = '1900-01-01'")
+
+    run_load(dirs["gold"], DSN)
+    assert query(CITY_BY_ORDER) == [("o1", "sao paulo"), ("o2", "rio de janeiro")]
+    s = stats(run_load(dirs["gold"], DSN))
+    assert all(v == (0, 0, 0) for v in s.values()), s
+
+
+def test_version_que_sobra_se_elimina(dirs):
+    run_load(dirs["gold"], DSN)
+    with psycopg.connect(DSN) as conn:  # versión con vigencia desde la carga, como antes
+        conn.execute("SET search_path TO olist_dw")
+        conn.execute(
+            "UPDATE dim_customer SET valid_to = '2017-01-01', is_current = false "
+            "WHERE customer_unique_id = 'u1'"
+        )
+        conn.execute(
+            "INSERT INTO dim_customer (customer_unique_id, customer_city, row_hash, valid_from, "
+            "loaded_run_id) VALUES ('u1', 'otra', 'x', '2017-01-01', 'viejo')"
+        )
+        conn.execute(
+            "UPDATE fact_orders SET customer_sk = "
+            "(SELECT customer_sk FROM dim_customer WHERE customer_city = 'otra') "
+            "WHERE order_id = 'o1'"
+        )
+    run_load(dirs["gold"], DSN)
+    assert query(CITY_BY_ORDER) == [("o1", "sao paulo"), ("o2", "rio de janeiro")]
+    assert query("SELECT count(*) FROM dim_customer") == [(2,)]
 
 
 def test_cambio_en_hecho_se_actualiza(dirs):

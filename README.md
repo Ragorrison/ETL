@@ -122,7 +122,7 @@ dim_customer ── fact_orders            (grano: un pedido)
                 dim_seller
 ```
 
-- **dim_customer** usa `customer_unique_id` (la persona). Olist crea un `customer_id` nuevo en cada pedido, así que usarlo como cliente inflaría la base de clientes de 96.096 a 99.441.
+- **dim_customer** usa `customer_unique_id` (la persona). Olist crea un `customer_id` nuevo en cada pedido, así que usarlo como cliente inflaría la base de clientes de 96.096 a 99.441. Tiene 96.355 filas porque 252 personas compraron desde más de una dirección y cada dirección es una versión.
 - **fact_orders** resume por pedido: ítems, valor, flete, pagos, medio de pago principal, última reseña, tiempos de entrega, atraso y banderas de calidad (`has_payment_mismatch`, `has_date_inconsistency`).
 - **Conciliación silver vs gold** (`gold.reconcile`): mismo número de pedidos, ítems y personas; mismas ventas y pagos al centavo; ninguna llave huérfana. Si algo no cuadra, el pipeline se detiene.
 
@@ -133,6 +133,7 @@ dim_customer ── fact_orders            (grano: un pedido)
 - **SCD tipo 2** en clientes, vendedores y productos, con dos tipos de atributo:
   - tipo 2 (dirección, categoría, medidas): un cambio cierra la versión actual y crea otra;
   - tipo 1 (número de pedidos, fotos del anuncio): se actualiza sin crear historia.
+- **De dónde sale la historia**: cada pedido de Olist trae la dirección de esa compra, así que las versiones de un cliente se reconstruyen desde sus pedidos y valen desde la fecha de compra. De vendedores y productos el origen no dice cuándo cambiaron, y la versión nueva vale desde la carga.
 - **Join "point in time"**: cada hecho apunta a la versión de la dimensión que estaba vigente en la fecha de compra. Si un cliente se muda, sus pedidos viejos conservan la dirección vieja.
 - **Upserts en hechos** (`ON CONFLICT DO UPDATE`) que solo reescriben filas cuyo `row_hash` cambió.
 - **Conciliación gold vs almacén** al final de cada carga y registro en `etl_load_log`.
@@ -143,14 +144,14 @@ dim_customer ── fact_orders            (grano: un pedido)
 |---|---|
 | fact_order_items | 112.650 |
 | fact_orders | 99.441 |
-| dim_customer | 96.096 |
+| dim_customer | 96.355 |
 | dim_product | 32.951 |
 | dim_seller | 3.095 |
 | dim_date | 800 |
 
 - Gold se construye en 1 s; la primera carga a PostgreSQL tarda unos 12 s.
 - **Segunda carga con los mismos datos: 0 inserciones, 0 actualizaciones** (idempotencia comprobada).
-- Las pruebas de integración comprueban el SCD tipo 2: al cambiar la ciudad de un cliente se cierra 1 versión, se crea 1 nueva y su pedido de 2017 sigue mostrando la ciudad anterior.
+- Los 99.441 pedidos apuntan a la misma dirección que traen en el origen. Guardar solo la última dirección de cada cliente dejaba 272 pedidos con una equivocada, 43 de ellos en otro estado.
 
 Primeras consultas sobre el almacén:
 
@@ -220,9 +221,7 @@ Resultados con los datos reales, en cortes sucesivos:
 | 2018-12-31 | 736 | 20 | 716 |
 | Repetir sin cambios | 0 | 0 | 0 |
 
-Los hechos y las versiones actuales de las dimensiones quedan **iguales, fila por fila, a los de una sola carga completa**.
-
-Limitación conocida: la versión nueva de una dimensión vale desde el momento de la carga. Si un cliente compra con una dirección nueva, ese pedido queda asociado a la dirección anterior, porque la compra ocurrió antes de la carga.
+Los hechos y el historial de direcciones quedan **iguales, fila por fila, a los de una sola carga completa**.
 
 ## Hoja de ruta
 
