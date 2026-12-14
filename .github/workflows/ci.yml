@@ -36,3 +36,12 @@ jobs:
           ruff format --check .
       - name: Tests (incluye integración con PostgreSQL)
         run: pytest -q
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Construir la imagen
+        run: docker build -t etl-olist .
+      - name: Comprobar que arranca con todas sus dependencias
+        run: docker run --rm --entrypoint python etl-olist -c "import olist_etl.flow, olist_etl.cli"

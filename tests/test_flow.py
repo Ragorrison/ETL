@@ -14,6 +14,8 @@ from prefect.testing.utilities import prefect_test_harness  # noqa: E402
 from olist_etl import flow as flow_mod  # noqa: E402
 from olist_etl.config import get_settings  # noqa: E402
 from olist_etl.extract import SchemaMismatchError  # noqa: E402
+from olist_etl.monitor import read_runs  # noqa: E402
+from olist_etl.quality import QualityError  # noqa: E402
 
 TASKS = ("extract_task", "quality_task", "transform_task", "gold_task", "load_task")
 
@@ -61,7 +63,7 @@ def test_error_de_calidad_detiene_el_flujo(work_dir):
     reviews = work_dir / "raw" / "olist_order_reviews_dataset.csv"
     text = reviews.read_text(encoding="utf-8")
     reviews.write_text(text.replace("r1,o2,1,", "r1,o2,9,"), encoding="utf-8")
-    with pytest.raises(flow_mod.QualityError):
+    with pytest.raises(QualityError):
         flow_mod.olist_flow()
     assert not (work_dir / "silver").exists()
 
@@ -88,6 +90,9 @@ def test_postgres_caido_se_reintenta(monkeypatch):
     monkeypatch.setattr(flow_mod, "run_load", fn)
     flow_mod.olist_flow(load=True)
     assert len(calls) == 3
+    [run] = read_runs(get_settings().reports_dir)
+    assert run.status == "ok"
+    assert run.attempts == len(run.stages) + 2  # los 2 reintentos quedan registrados
 
 
 def test_reintentos_se_agotan(monkeypatch):

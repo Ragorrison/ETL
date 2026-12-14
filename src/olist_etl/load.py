@@ -28,7 +28,6 @@ from __future__ import annotations
 
 import io
 import logging
-import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from importlib.resources import files
@@ -40,6 +39,7 @@ from psycopg import sql
 
 from olist_etl.incremental import STATE_SCHEMA, Changes, diff, order_fingerprints
 from olist_etl.logging_setup import log
+from olist_etl.monitor import new_run_id
 
 logger = logging.getLogger(__name__)
 
@@ -581,7 +581,7 @@ def run_load(
     """Con `force` sube todos los hechos, no solo los de los pedidos que cambiaron."""
     gold = read_gold(gold_dir)
     current = order_fingerprints(*[gold[f.table] for f in FACTS])
-    run_id = run_id or datetime.now(UTC).strftime("%Y%m%dT%H%M%S") + "-" + uuid.uuid4().hex[:6]
+    run_id = run_id or new_run_id()
     load_ts = datetime.now(UTC).replace(tzinfo=None)
     results: list[LoadStats] = []
 
@@ -648,6 +648,10 @@ def run_load(
                 ],
             )
     return results
+
+
+def changed_rows(results: list[LoadStats]) -> int:
+    return sum(r.inserted + r.updated + r.closed for r in results)
 
 
 def format_stats(results: list[LoadStats]) -> str:

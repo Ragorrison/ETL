@@ -21,6 +21,7 @@ CSV Kaggle ─► [Extract] ─► bronze ─► [Quality] ─► [Transform] �
 | 3. Gold y carga | `gold.py`, `load.py`, `sql/schema.sql` | Modelo estrella conciliado, carga idempotente con historia |
 | 4. Orquestación e incremental | `flow.py`, `incremental.py`, `simulate.py` | Los fallos pasajeros se reintentan; solo se procesan los pedidos que cambiaron |
 | 5. Analítica | `sql/views.sql`, `powerbi/Olist.pbip` | Una sola definición de cada métrica, para todas las herramientas |
+| 6. Operación | `monitor.py`, `Dockerfile`, [`docs/decisiones`](docs/decisiones/README.md) | Corre igual en cualquier equipo y cada fallo deja rastro |
 
 ## Modelo de origen
 
@@ -55,7 +56,16 @@ $env:OLIST_TEST_PG_DSN = "postgresql://olist:olist@localhost:5432/olist_test"
 pytest -q
 ```
 
-Comandos: `extract [--force]`, `quality`, `transform`, `gold [--force]`, `load [--force]`, `run [--force] [--load]`, `flow [--force] [--load]` (igual que `run`, con Prefect), `simulate --until AAAA-MM-DD`.
+Comandos: `extract [--force]`, `quality`, `transform`, `gold [--force]`, `load [--force]`, `run [--force] [--load]`, `flow [--force] [--load]` (igual que `run`, con Prefect), `status [--last N]`, `simulate --until AAAA-MM-DD`.
+
+### Todo dentro de Docker
+
+Sin instalar Python: solo Docker y los 9 CSV en `data/raw`.
+
+```powershell
+docker compose run --rm --build etl    # levanta PostgreSQL y corre el pipeline completo
+docker compose run --rm etl status     # cualquier otro comando
+```
 
 ### Reporte en Power BI
 
@@ -273,6 +283,33 @@ La frecuencia del RFM no se divide en quintiles como es habitual: el 97 % de los
 - **Peor mes** (entre enero de 2017 y agosto de 2018): el 21 % de los pedidos comprados en marzo de 2018 llegó tarde.
 - **Clientes por recuperar:** quienes compraron una vez, gastaron mucho y llevan más de 6 meses sin volver son el 22,5 % de los clientes y el 42,2 % de las ventas.
 
+## Fase 6: operación
+
+### Observabilidad
+
+Cada corrida deja su rastro en `data/reports/runs.jsonl`, también cuando falla. `status` lo resume. Esta es una prueba con PostgreSQL apagado:
+
+```
+corrida                 estado     segundos  reintentos  etapas
+20261214T163209-c4886d  ok             16.9           0  extract=2.2s quality=0.6s transform=2.3s gold=1.7s load=10.1s
+20261214T163239-daa4bc  ok              7.5           0  extract=0.8s quality=0.7s transform=2.2s gold=1.6s load=2.2s
+20261214T163600-8a187b  failed         10.9           3  extract=1.2s quality=0.8s transform=2.4s gold=1.9s load=4.7s
+
+ALERTA  load falló: OperationalError: failed to resolve host ...
+```
+
+Avisa, y sale con código 1, si la última corrida:
+
+- falló o se cortó a la mitad;
+- leyó más de un 10 % menos filas que la anterior;
+- tardó más del triple de lo normal (a partir de 5 corridas comparables).
+
+El `run_id` es el mismo en el diario y en `etl_load_log`, así que se puede ir de una corrida a lo que cambió en cada tabla. Los segundos no incluyen la espera entre reintentos.
+
+### Decisiones
+
+[`docs/decisiones`](docs/decisiones/README.md) explica por qué el proyecto es así: qué se eligió, qué se descartó y qué cuesta cada decisión.
+
 ## Hoja de ruta
 
 - [x] Fase 1: extracción, contratos, calidad, pruebas y CI
@@ -280,4 +317,4 @@ La frecuencia del RFM no se divide en quintiles como es habitual: el 97 % de los
 - [x] Fase 3: modelo estrella en gold y carga a PostgreSQL con upserts y SCD tipo 2
 - [x] Fase 4: orquestación con Prefect, reintentos y cargas incrementales
 - [x] Fase 5: analítica (GMV, ticket promedio, cohortes, RFM, cumplimiento de entregas) y reporte en Power BI
-- [ ] Fase 6: Docker, observabilidad y documentación de decisiones (ADR)
+- [x] Fase 6: Docker, observabilidad y documentación de decisiones (ADR)

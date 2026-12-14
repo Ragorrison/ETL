@@ -1,4 +1,6 @@
-# PostgreSQL local para el almacén. Uso: docker compose up -d
+# docker compose up -d                     solo PostgreSQL
+# docker compose run --rm --build etl      pipeline completo dentro de Docker
+# docker compose run --rm etl status       cualquier otro comando
 name: etl_olist
 
 services:
@@ -18,6 +20,19 @@ services:
       test: ["CMD-SHELL", "pg_isready -U olist"]
       interval: 5s
       retries: 10
+
+  etl:
+    build: .
+    image: etl-olist
+    profiles: ["etl"]    # no arranca con `up`: se corre cuando se necesita
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      # Dentro de la red de Docker, PostgreSQL se llama "postgres" y no "localhost".
+      OLIST_PG_DSN: postgresql://olist:olist@postgres:5432/olist
+    volumes:
+      - ./data:/app/data
 
 volumes:
   pgdata:

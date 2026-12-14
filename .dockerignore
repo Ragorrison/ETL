@@ -1,0 +1,6 @@
+# Solo entra lo que la imagen necesita: ni datos, ni contraseñas, ni historial de Git.
+*
+!pyproject.toml
+!README.md
+!src
+**/__pycache__

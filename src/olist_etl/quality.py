@@ -128,6 +128,10 @@ def check_foreign_keys(frames: dict[str, pl.DataFrame]) -> list[CheckResult]:
     return results
 
 
+class QualityError(Exception):
+    """Bronze viola el contrato de datos: no se puede continuar."""
+
+
 def run_quality(bronze_dir: Path, reports_dir: Path) -> tuple[list[CheckResult], Path]:
     frames = {name: pl.read_parquet(bronze_dir / f"{name}.parquet") for name in CONTRACTS}
     results: list[CheckResult] = []
@@ -151,6 +155,12 @@ def run_quality(bronze_dir: Path, reports_dir: Path) -> tuple[list[CheckResult],
     path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
     log(logger, "calidad evaluada", report=str(path), **report["summary"])
     return results, path
+
+
+def raise_on_errors(results: list[CheckResult], path: Path) -> None:
+    errors = [r for r in results if r.severity == "error"]
+    if errors:
+        raise QualityError(f"{len(errors)} chequeos con error. Detalle en {path}")
 
 
 def format_table(results: list[CheckResult]) -> str:
