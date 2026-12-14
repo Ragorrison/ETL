@@ -17,7 +17,7 @@ CSV Kaggle ─► [Extract] ─► bronze ─► [Quality] ─► [Transform] �
 | 1. Extracción y calidad | `extract.py`, `contracts.py`, `quality.py` | Nada entra sin cumplir su contrato |
 | 2. Silver | `transform.py` | Datos limpios y tipados, mismo grano del origen |
 | 3. Gold y carga | `gold.py`, `load.py`, `sql/schema.sql` | Modelo estrella conciliado, carga idempotente con historia |
-| 4. Orquestación | `flow.py` | Los fallos pasajeros se reintentan, los errores de datos detienen el flujo |
+| 4. Orquestación e incremental | `flow.py`, `incremental.py`, `simulate.py` | Los fallos pasajeros se reintentan; solo se procesan los pedidos que cambiaron |
 
 ## Modelo de origen
 
@@ -52,7 +52,7 @@ $env:OLIST_TEST_PG_DSN = "postgresql://olist:olist@localhost:5432/olist_test"
 pytest -q
 ```
 
-Comandos: `extract [--force]`, `quality`, `transform`, `gold`, `load`, `run [--force] [--load]`, `flow [--force] [--load]` (igual que `run`, con Prefect).
+Comandos: `extract [--force]`, `quality`, `transform`, `gold [--force]`, `load [--force]`, `run [--force] [--load]`, `flow [--force] [--load]` (igual que `run`, con Prefect), `simulate --until AAAA-MM-DD`.
 
 ### Verlo paso a paso en un notebook
 
@@ -160,7 +160,9 @@ Primeras consultas sobre el almacén:
 - Roraima (RR) es el estado con entregas más lentas: 29,4 días en promedio.
 - 1.022 pedidos tienen una diferencia de más de R$ 1 entre lo pagado y lo cobrado (marcados con `has_payment_mismatch`).
 
-## Fase 4: orquestación con Prefect (en curso)
+## Fase 4: orquestación y cargas incrementales
+
+### Flujo de Prefect
 
 `flow.py` ejecuta las mismas etapas que `run`, cada una como una tarea de Prefect:
 
@@ -177,14 +179,56 @@ python -m olist_etl flow --load
 - **La conexión a PostgreSQL no es un parámetro del flujo**, porque Prefect guarda y muestra los parámetros.
 - Sin configuración extra, Prefect usa un servidor temporal. Para ver las corridas en el navegador (http://127.0.0.1:4200), deja `prefect server start` abierto en otra terminal y define `$env:PREFECT_API_URL = "http://127.0.0.1:4200/api"` antes de correr el flujo.
 
+### Cargas incrementales
+
+Filtrar por fecha de compra no alcanza: un pedido de junio se entrega en julio y recibe su reseña en agosto. Por eso cada pedido tiene una **huella** (md5 de su contenido) y se procesa si es nueva o cambió.
+
+- **Gold y la carga guardan sus huellas por separado**, y solo al terminar bien. Las de la carga (`etl_order_state`) se escriben en la misma transacción que los datos: si la carga falla, la corrida siguiente retoma los mismos pedidos.
+- **Los hechos son incrementales; silver y las dimensiones se calculan completos**, porque son rápidos y las dimensiones dependen de todo el historial.
+- **Un pedido que deja de venir no se borra**: se conserva, se marca con `missing_since` y se avisa en el log.
+- **`--force` reprocesa todo.** Si cambia el código de `gold.py`, los hechos de gold se recalculan solos.
+
+El dataset es una foto fija, así que `simulate` genera los CSV como se veían en una fecha. Para probarlo sin tocar los datos reales, en una ventana nueva de PowerShell con `.venv` activado:
+
+```powershell
+docker exec etl-olist-postgres createdb -U olist olist_sim    # solo la primera vez
+
+$env:OLIST_RAW_DIR = "data/sim/raw"
+$env:OLIST_BRONZE_DIR = "data/sim/bronze"
+$env:OLIST_SILVER_DIR = "data/sim/silver"
+$env:OLIST_GOLD_DIR = "data/sim/gold"
+$env:OLIST_REPORTS_DIR = "data/sim/reports"
+$env:OLIST_PG_DSN = "postgresql://olist:olist@localhost:5432/olist_sim"
+$env:OLIST_LOG_LEVEL = "WARNING"
+
+foreach ($corte in "2018-06-30", "2018-07-31", "2018-08-31") {
+    python -m olist_etl simulate --until $corte
+    python -m olist_etl run --load
+}
+```
+
+Al terminar, cierra esa ventana para volver a los datos reales.
+
+Resultados con los datos reales, en cortes sucesivos:
+
+| Corte | Pedidos subidos | Nuevos | Actualizados |
+|---|---|---|---|
+| 2017-12-31 | 45.430 | 45.430 | 0 |
+| 2018-06-30 | 44.439 | 41.187 | 3.252 |
+| 2018-07-31 | 8.788 | 6.292 | 2.496 |
+| 2018-08-31 | 9.500 | 6.512 | 2.988 |
+| 2018-12-31 | 736 | 20 | 716 |
+| Repetir sin cambios | 0 | 0 | 0 |
+
+Los hechos y las versiones actuales de las dimensiones quedan **iguales, fila por fila, a los de una sola carga completa**.
+
+Limitación conocida: la versión nueva de una dimensión vale desde el momento de la carga. Si un cliente compra con una dirección nueva, ese pedido queda asociado a la dirección anterior, porque la compra ocurrió antes de la carga.
+
 ## Hoja de ruta
 
 - [x] Fase 1: extracción, contratos, calidad, pruebas y CI
 - [x] Fase 2: capa silver (tipado de fechas, limpieza, deduplicación, geolocalización por código postal)
 - [x] Fase 3: modelo estrella en gold y carga a PostgreSQL con upserts y SCD tipo 2
-- [ ] Fase 4: orquestación con Prefect
-  - [x] Flujo con reintentos
-  - [ ] Programación de corridas
-  - [ ] Cargas incrementales
+- [x] Fase 4: orquestación con Prefect, reintentos y cargas incrementales
 - [ ] Fase 5: analítica (GMV, ticket promedio, cohortes, RFM, cumplimiento de entregas)
 - [ ] Fase 6: Docker, observabilidad y documentación de decisiones (ADR)

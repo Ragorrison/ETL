@@ -84,7 +84,7 @@ def test_error_permanente_no_se_reintenta(monkeypatch, exc):
 
 
 def test_postgres_caido_se_reintenta(monkeypatch):
-    fn, calls = failing(psycopg.OperationalError("sin conexión"), 2, lambda *a: [])
+    fn, calls = failing(psycopg.OperationalError("sin conexión"), 2, lambda *a, **k: [])
     monkeypatch.setattr(flow_mod, "run_load", fn)
     flow_mod.olist_flow(load=True)
     assert len(calls) == 3

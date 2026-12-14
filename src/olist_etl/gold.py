@@ -12,16 +12,22 @@ Hechos:
 
 Las dimensiones salen de aquí como "foto actual". El historial (SCD tipo 2) lo arma la carga
 a PostgreSQL comparando esta foto contra lo que ya hay en el almacén (ver load.py).
+
+Los hechos se calculan solo para los pedidos nuevos o modificados y se unen a los que ya
+estaban en gold. Las dimensiones se calculan completas: son pequeñas y dependen de todo el
+historial (por ejemplo, el número de pedidos de un cliente).
 """
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from dataclasses import dataclass
 from pathlib import Path
 
 import polars as pl
 
+from olist_etl.incremental import diff, empty_state, order_fingerprints
 from olist_etl.logging_setup import log
 
 logger = logging.getLogger(__name__)
@@ -36,6 +42,9 @@ SILVER_TABLES = (
     "products",
     "geolocation",
 )
+
+FACT_KEYS = {"fact_order_items": ["order_id", "order_item_id"], "fact_orders": ["order_id"]}
+STATE_NAME = "_order_state.parquet"
 
 # Diferencia máxima (en reales) aceptada entre lo pagado y lo cobrado en ítems + flete.
 PAYMENT_TOLERANCE = 1.0
@@ -232,7 +241,8 @@ def build_fact_orders(
         pl.col("freight_value").sum().round(2).alias("freight_value"),
     )
     payment_totals = (
-        payments.sort("payment_value", descending=True)
+        # El segundo criterio desempata: sin él, el resultado dependería del orden de las filas.
+        payments.sort("payment_value", "payment_sequential", descending=[True, False])
         .group_by("order_id")
         .agg(
             pl.col("payment_value").sum().round(2).alias("payment_value"),
@@ -243,7 +253,7 @@ def build_fact_orders(
     )
     # Un pedido puede tener varias reseñas: queda la respondida más recientemente.
     last_review = (
-        reviews.sort("review_answer_timestamp", nulls_last=False)
+        reviews.sort("review_answer_timestamp", "review_id", nulls_last=False)
         .group_by("order_id")
         .agg(pl.col("review_score").last(), pl.col("has_comment").last())
     )
@@ -344,18 +354,91 @@ def reconcile(silver: dict[str, pl.DataFrame], gold: dict[str, pl.DataFrame]) ->
 # ------------------------------------------------------------------------------ orquesta
 
 
-def build_gold(silver: dict[str, pl.DataFrame]) -> dict[str, pl.DataFrame]:
+def build_dims(silver: dict[str, pl.DataFrame]) -> dict[str, pl.DataFrame]:
     s = silver
     return {
         "dim_date": build_dim_date(s["orders"]),
         "dim_customer": build_dim_customer(s["customers"], s["orders"], s["geolocation"]),
         "dim_seller": build_dim_seller(s["sellers"], s["geolocation"]),
         "dim_product": build_dim_product(s["products"]),
+    }
+
+
+def build_facts(silver: dict[str, pl.DataFrame]) -> dict[str, pl.DataFrame]:
+    s = silver
+    return {
         "fact_order_items": build_fact_order_items(s["order_items"], s["orders"], s["customers"]),
         "fact_orders": build_fact_orders(
             s["orders"], s["order_items"], s["order_payments"], s["order_reviews"], s["customers"]
         ),
     }
+
+
+def build_gold(silver: dict[str, pl.DataFrame]) -> dict[str, pl.DataFrame]:
+    """Modelo completo, calculado desde cero."""
+    return {**build_dims(silver), **build_facts(silver)}
+
+
+def silver_fingerprints(silver: dict[str, pl.DataFrame]) -> pl.DataFrame:
+    """Huella de todo lo que usan los hechos de cada pedido, incluida la persona que compró."""
+    orders = silver["orders"].join(_customer_map(silver["customers"]), on="customer_id", how="left")
+    return order_fingerprints(
+        orders, silver["order_items"], silver["order_payments"], silver["order_reviews"]
+    )
+
+
+def read_state(gold_dir: Path, logic: str) -> pl.DataFrame:
+    """Huellas de los pedidos que ya están en gold, o vacío si hay que calcularlo todo."""
+    needed = [gold_dir / STATE_NAME, *(gold_dir / f"{t}.parquet" for t in FACT_KEYS)]
+    if not all(p.exists() for p in needed):
+        return empty_state()
+    state = pl.read_parquet(needed[0])
+    # Si cambió el código de este módulo, los hechos anteriores pueden estar desactualizados.
+    if state.filter(pl.col("logic") != logic).height:
+        log(logger, "cambió la lógica de gold, se recalculan todos los pedidos")
+        return empty_state()
+    return state.select("order_id", "fingerprint")
+
+
+def build_facts_incremental(
+    silver: dict[str, pl.DataFrame], gold_dir: Path, current: pl.DataFrame, previous: pl.DataFrame
+) -> dict[str, pl.DataFrame]:
+    """Calcula los hechos de los pedidos que cambiaron y conserva los demás."""
+    changes = diff(current, previous)
+    log(
+        logger,
+        "pedidos por procesar en gold",
+        nuevos=len(changes.new),
+        modificados=len(changes.modified),
+        sin_cambios=current.height - len(changes.new) - len(changes.modified),
+    )
+    if previous.is_empty():
+        return build_facts(silver)
+
+    ids = changes.to_process
+    by_order = ("orders", "order_items", "order_payments", "order_reviews")
+    subset = {
+        **silver,
+        **{t: silver[t].join(ids, on="order_id", how="semi") for t in by_order},
+    }
+    unchanged = current.join(ids, on="order_id", how="anti")
+    return {
+        name: pl.concat(
+            [
+                pl.read_parquet(gold_dir / f"{name}.parquet").join(
+                    unchanged, on="order_id", how="semi"
+                ),
+                df,
+            ]
+        ).sort(FACT_KEYS[name])
+        for name, df in build_facts(subset).items()
+    }
+
+
+def _write(df: pl.DataFrame, path: Path) -> None:
+    tmp = path.with_suffix(".parquet.tmp")
+    df.write_parquet(tmp, compression="zstd")
+    tmp.replace(path)
 
 
 def read_silver(silver_dir: Path) -> dict[str, pl.DataFrame]:
@@ -367,19 +450,26 @@ def read_silver(silver_dir: Path) -> dict[str, pl.DataFrame]:
     return {t: pl.read_parquet(silver_dir / f"{t}.parquet") for t in SILVER_TABLES}
 
 
-def run_gold(silver_dir: Path, gold_dir: Path) -> list[GoldResult]:
+def run_gold(silver_dir: Path, gold_dir: Path, force: bool = False) -> list[GoldResult]:
+    """Con `force` recalcula todos los pedidos, no solo los que cambiaron."""
     gold_dir.mkdir(parents=True, exist_ok=True)
     silver = read_silver(silver_dir)
-    gold = build_gold(silver)
+    logic = hashlib.md5(Path(__file__).read_bytes()).hexdigest()
+    current = silver_fingerprints(silver)
+    previous = empty_state() if force else read_state(gold_dir, logic)
+    gold = {
+        **build_dims(silver),
+        **build_facts_incremental(silver, gold_dir, current, previous),
+    }
     totals = reconcile(silver, gold)
     log(logger, "conciliación silver vs gold correcta", **totals)
 
     results = []
     for name, df in gold.items():
         out = gold_dir / f"{name}.parquet"
-        tmp = out.with_suffix(".parquet.tmp")
-        df.write_parquet(tmp, compression="zstd")
-        tmp.replace(out)
+        _write(df, out)
         results.append(GoldResult(name, df.height, str(out)))
         log(logger, "tabla gold escrita", table=name, rows=df.height)
+    # Al final: si algo falló antes, la próxima corrida vuelve a procesar estos pedidos.
+    _write(current.with_columns(pl.lit(logic).alias("logic")), gold_dir / STATE_NAME)
     return results

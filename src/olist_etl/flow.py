@@ -73,26 +73,30 @@ def transform_task() -> None:
 
 
 @task(name="gold", **FILE_TASK)
-def gold_task() -> None:
+def gold_task(force: bool = False) -> None:
     s = get_settings()
-    results = run_gold(s.silver_dir, s.gold_dir)
+    results = run_gold(s.silver_dir, s.gold_dir, force=force)
     lines = [f"{r.table:<20}{r.rows:>10,}" for r in results]
     get_run_logger().info("Gold\n%s", "\n".join(lines))
 
 
 @task(name="load", **DB_TASK)
-def load_task() -> None:
+def load_task(force: bool = False) -> None:
     # El DSN se lee aquí y no llega como parámetro: Prefect guarda y muestra los parámetros.
     s = get_settings()
-    get_run_logger().info("Almacén\n%s", format_stats(run_load(s.gold_dir, s.pg_dsn)))
+    results = run_load(s.gold_dir, s.pg_dsn, force=force)
+    get_run_logger().info("Almacén\n%s", format_stats(results))
 
 
 @flow(name="olist-etl")
 def olist_flow(force: bool = False, load: bool = False) -> None:
-    """extract -> quality -> transform -> gold -> load (opcional)."""
+    """extract -> quality -> transform -> gold -> load (opcional).
+
+    Con `force` se reprocesa todo, no solo los pedidos que cambiaron.
+    """
     extract_task(force)
     quality_task()
     transform_task()
-    gold_task()
+    gold_task(force)
     if load:
-        load_task()
+        load_task(force)

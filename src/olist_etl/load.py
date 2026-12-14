@@ -12,7 +12,12 @@ Cómo funciona cada corrida (todo en UNA transacción: o queda todo o no queda n
 4. Hechos con upsert (INSERT ... ON CONFLICT DO UPDATE): solo se reescriben las filas cuyo
    contenido cambió (comparando row_hash). Cada hecho se une a la versión de la dimensión que
    estaba vigente en la fecha de compra (join "point in time").
-5. Concilia el almacén contra gold y registra todo en etl_load_log.
+5. Concilia el almacén completo contra gold y registra todo en etl_load_log.
+
+Solo se suben los hechos de los pedidos nuevos o modificados. Las huellas de lo ya cargado
+viven en etl_order_state y se actualizan en la misma transacción que los datos, así que nunca
+dicen que se cargó algo que no está. Un pedido que deja de venir en el origen no se borra (el
+archivo podría estar incompleto): se conserva, se marca con missing_since y se avisa.
 
 Correr la carga dos veces con los mismos datos no cambia nada (idempotente).
 """
@@ -31,6 +36,7 @@ import polars as pl
 import psycopg
 from psycopg import sql
 
+from olist_etl.incremental import STATE_SCHEMA, Changes, diff, order_fingerprints
 from olist_etl.logging_setup import log
 
 logger = logging.getLogger(__name__)
@@ -378,7 +384,42 @@ def load_fact(conn: psycopg.Connection, spec: FactSpec, df: pl.DataFrame, run_id
     return LoadStats(spec.table, df.height, inserted=sum(flags), updated=flags.count(False))
 
 
+# --------------------------------------------------------------------- estado incremental
+
+
+def read_state(conn: psycopg.Connection) -> pl.DataFrame:
+    rows = conn.execute("SELECT order_id, fingerprint FROM etl_order_state").fetchall()
+    return pl.DataFrame(rows, schema=STATE_SCHEMA, orient="row")
+
+
+def save_state(conn: psycopg.Connection, current: pl.DataFrame, changes: Changes) -> None:
+    changed = current.join(changes.to_process, on="order_id", how="semi")
+    stage(conn, "stg_order_state", changed, like="etl_order_state")
+    conn.execute(
+        "INSERT INTO etl_order_state (order_id, fingerprint) "
+        "SELECT order_id, fingerprint FROM stg_order_state "
+        "ON CONFLICT (order_id) DO UPDATE "
+        "SET fingerprint = EXCLUDED.fingerprint, updated_at = now()"
+    )
+    conn.execute(
+        "UPDATE etl_order_state SET missing_since = now() "
+        "WHERE missing_since IS NULL AND order_id = ANY(%s)",
+        [changes.missing],
+    )
+    conn.execute(
+        "UPDATE etl_order_state SET missing_since = NULL "
+        "WHERE missing_since IS NOT NULL AND NOT order_id = ANY(%s)",
+        [changes.missing],
+    )
+
+
 # -------------------------------------------------------------------------- conciliación
+
+# Los pedidos que ya no vienen en el origen siguen en el almacén, pero no en gold.
+IN_SOURCE = (
+    "NOT EXISTS (SELECT 1 FROM etl_order_state e "
+    "WHERE e.order_id = f.order_id AND e.missing_since IS NOT NULL)"
+)
 
 
 def reconcile_warehouse(conn: psycopg.Connection, gold: dict[str, pl.DataFrame]) -> dict:
@@ -386,22 +427,28 @@ def reconcile_warehouse(conn: psycopg.Connection, gold: dict[str, pl.DataFrame])
     checks = {
         "fact_order_items.filas": (
             gold["fact_order_items"].height,
-            "SELECT count(*) FROM fact_order_items",
+            f"SELECT count(*) FROM fact_order_items f WHERE {IN_SOURCE}",
         ),
         "fact_order_items.ventas_centavos": (
             round(gold["fact_order_items"]["price"].sum() * 100),
-            "SELECT round(sum(price) * 100) FROM fact_order_items",
+            "SELECT round(coalesce(sum(price), 0) * 100) FROM fact_order_items f "
+            f"WHERE {IN_SOURCE}",
         ),
-        "fact_orders.filas": (gold["fact_orders"].height, "SELECT count(*) FROM fact_orders"),
+        "fact_orders.filas": (
+            gold["fact_orders"].height,
+            f"SELECT count(*) FROM fact_orders f WHERE {IN_SOURCE}",
+        ),
         "fact_orders.pagos_centavos": (
             round(gold["fact_orders"]["payment_value"].sum() * 100),
-            "SELECT round(coalesce(sum(payment_value), 0) * 100) FROM fact_orders",
+            "SELECT round(coalesce(sum(payment_value), 0) * 100) FROM fact_orders f "
+            f"WHERE {IN_SOURCE}",
         ),
     }
     for dim in DIMS:
         checks[f"{dim.table}.versiones_actuales"] = (
             gold[dim.table].height,
-            f"SELECT count(*) FROM {dim.table} WHERE is_current",
+            f"SELECT count(*) FROM {dim.table} JOIN stg_{dim.table} USING ({dim.natural_key}) "
+            "WHERE is_current",
         )
     result, failed = {}, {}
     for name, (expected, query) in checks.items():
@@ -427,19 +474,48 @@ def read_gold(gold_dir: Path) -> dict[str, pl.DataFrame]:
     return {n: pl.read_parquet(gold_dir / f"{n}.parquet") for n in names}
 
 
-def run_load(gold_dir: Path, dsn: str, run_id: str | None = None) -> list[LoadStats]:
+def run_load(
+    gold_dir: Path, dsn: str, run_id: str | None = None, force: bool = False
+) -> list[LoadStats]:
+    """Con `force` sube todos los hechos, no solo los de los pedidos que cambiaron."""
     gold = read_gold(gold_dir)
+    current = order_fingerprints(*[gold[f.table] for f in FACTS])
     run_id = run_id or datetime.now(UTC).strftime("%Y%m%dT%H%M%S") + "-" + uuid.uuid4().hex[:6]
     load_ts = datetime.now(UTC).replace(tzinfo=None)
     results: list[LoadStats] = []
 
     with psycopg.connect(dsn) as conn, conn.transaction():
         apply_schema(conn)
+        changes = diff(current, read_state(conn))
+        if force:
+            changes = Changes(current["order_id"].to_list(), [], changes.missing)
+        log(
+            logger,
+            "pedidos por cargar",
+            run_id=run_id,
+            nuevos=len(changes.new),
+            modificados=len(changes.modified),
+            sin_cambios=current.height - changes.to_process.height,
+        )
+        if changes.missing:
+            log(
+                logger,
+                "pedidos del almacén que ya no vienen en el origen, se conservan",
+                logging.WARNING,
+                run_id=run_id,
+                pedidos=len(changes.missing),
+                ejemplos=changes.missing[:5],
+            )
+        delta = {
+            f.table: gold[f.table].join(changes.to_process, on="order_id", how="semi")
+            for f in FACTS
+        }
+
         timings = []
         for step in (
             lambda: load_dim_date(conn, gold["dim_date"]),
             *[lambda d=d: load_scd2(conn, d, gold[d.table], run_id, load_ts) for d in DIMS],
-            *[lambda f=f: load_fact(conn, f, gold[f.table], run_id) for f in FACTS],
+            *[lambda f=f: load_fact(conn, f, delta[f.table], run_id) for f in FACTS],
         ):
             started = datetime.now(UTC)
             stats = step()
@@ -447,6 +523,7 @@ def run_load(gold_dir: Path, dsn: str, run_id: str | None = None) -> list[LoadSt
             results.append(stats)
             log(logger, "tabla cargada", run_id=run_id, **stats.__dict__)
 
+        save_state(conn, current, changes)
         totals = reconcile_warehouse(conn, gold)
         log(logger, "conciliación gold vs almacén correcta", run_id=run_id, **totals)
 

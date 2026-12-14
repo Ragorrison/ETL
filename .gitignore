@@ -5,6 +5,7 @@ data/bronze/
 data/silver/
 data/gold/
 data/reports/
+data/sim/
 *.zip
 
 # Python

@@ -162,3 +162,14 @@ CREATE TABLE IF NOT EXISTS etl_load_log (
     finished_at  TIMESTAMPTZ NOT NULL,
     PRIMARY KEY (run_id, table_name)
 );
+
+-- --------------------------------------------------------------------- carga incremental
+
+-- Huella de cada pedido tal como se cargó por última vez. Cambia en la misma transacción
+-- que los hechos, así que siempre describe lo que de verdad hay en el almacén.
+CREATE TABLE IF NOT EXISTS etl_order_state (
+    order_id      TEXT        PRIMARY KEY,
+    fingerprint   CHAR(32)    NOT NULL,
+    missing_since TIMESTAMPTZ,               -- desde cuándo no viene en el origen
+    updated_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
